@@ -736,6 +736,16 @@ It handles one channel per policy, SMS by default:
 | `./Enable-FirstNetSms.ps1 -Expand [-Channel Voice\|Both] -Percent 100 [-AllUsers]` | Same choice of channel |
 | `./Enable-FirstNetSms.ps1 -Rollback <backup.json>` | The channel recorded in that backup |
 
+**Who gets FirstNet.** A channel's policy says which users may use it at all (`includeTargets`) and what share of
+their sign-ins goes to the provider (`migrationPercentage`); nothing sends chosen users to the provider and the rest
+to Microsoft. So `-Activate` works in one of two ways:
+
+- **The channel is off:** it's switched on for the pilot group only (`-PilotGroup`, default `FirstNet-SMS-Pilot`;
+  `-PilotUsers` adds members), all through FirstNet. The group decides who uses FirstNet. Widen it by adding members,
+  or with `-Expand -AllUsers`.
+- **The channel is already in use:** its users are kept and `-Percent` of their sign-ins go through FirstNet. There's
+  no pilot group, and you can't choose which users land in that share. Widen it with `-Expand -Percent 100`.
+
 Before each change the script saves the channel's current policy to its own file
 (`sms-policy-backup-*.json` or `voice-policy-backup-*.json`); `-Rollback` restores that policy's
 state, include targets and provider settings. Voice uses the same Function, endpoint URL and
