@@ -51,10 +51,12 @@ Assert ($a.Mode -eq 'pilot-group' -and $a.Body.state -eq 'enabled') 'SMS off: en
 Assert (@($a.Body.includeTargets).Count -eq 1 -and $a.Body.includeTargets[0].id -eq $group) 'SMS off: pilot group only'
 Assert ($a.Body.telecomProviderSettings.migrationPercentage -eq 100 -and -not $a.Body.telecomProviderSettings.isEvaluationModeEnabled) 'live, 100%'
 Assert ((Get-FirstNetActivation -Current $off -AppId $app -EndpointUrl $url -GroupId $group -Evaluate).Body.telecomProviderSettings.isEvaluationModeEnabled) '-Evaluate sets evaluation mode'
+Assert ($a.Summary -match 'was off here' -and $a.Summary -match 'who is in the group') 'SMS off: the plan says the group decides who uses FirstNet'
 
 # --- activation: SMS already in use -> never narrow it; require -Percent
 $inUse = @{ state = 'enabled'; includeTargets = @(@{ targetType = 'group'; id = 'all_users' }); telecomProviderSettings = $null }
 Assert-Throws { Get-FirstNetActivation -Current $inUse -AppId $app -EndpointUrl $url -GroupId $group } 'switch SMS off for everyone else.*-Percent'
+Assert-Throws { Get-FirstNetActivation -Current $inUse -AppId $app -EndpointUrl $url -GroupId $group } 'only a share'
 $a = Get-FirstNetActivation -Current $inUse -AppId $app -EndpointUrl $url -Percent 5
 Assert ($a.Mode -eq 'existing-targets' -and -not $a.Body.ContainsKey('includeTargets') -and -not $a.Body.ContainsKey('state')) 'existing targets untouched'
 Assert ($a.Body.telecomProviderSettings.migrationPercentage -eq 5) '5% through FirstNet'

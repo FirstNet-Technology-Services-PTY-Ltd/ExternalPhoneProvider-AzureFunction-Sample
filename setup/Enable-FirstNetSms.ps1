@@ -9,8 +9,8 @@
       ./Enable-FirstNetSms.ps1                 Check prerequisites, deploy Microsoft's Function with the FirstNet
                                                adapter (Setup-Epp.ps1), keep one instance warm, print a setup code.
                                                Email the setup code to FirstNet.
-      ./Enable-FirstNetSms.ps1 -Activate       After FirstNet confirms: back up the SMS policy and send SMS codes
-                                               through FirstNet for a pilot group.
+      ./Enable-FirstNetSms.ps1 -Activate       After FirstNet confirms: back up the SMS policy and start sending SMS
+                                               codes through FirstNet (see WHO GETS FIRSTNET below).
       ./Enable-FirstNetSms.ps1 -Expand -Percent 100 [-AllUsers]
                                                Widen the rollout.
       ./Enable-FirstNetSms.ps1 -Rollback <backup.json>
@@ -24,19 +24,43 @@
 
     ./Enable-FirstNetSms.ps1 -SetupCode prints the setup code again.
 
+    WHO GETS FIRSTNET
+    Microsoft's SMS policy has two settings: which users may use SMS sign-in at all, and what share of their SMS
+    sign-ins goes to an external provider such as FirstNet (the rest use Microsoft's own SMS). There is no setting
+    that sends some users to FirstNet and others to Microsoft. So what -Activate does depends on your SMS policy now
+    (Entra admin center > Authentication methods > Policies > SMS):
+
+      SMS sign-in is off       You choose the users. -Activate switches SMS on for the pilot group only
+                               (FirstNet-SMS-Pilot, or -PilotGroup), all of it through FirstNet. Add people with
+                               -PilotUsers or by adding them to the group. To widen it, add more people, or run
+                               -Expand -AllUsers to switch SMS on for everyone, through FirstNet.
+      SMS is already in use    You choose a percentage, not users. -Activate keeps the users who have SMS today and
+      (for example all users)  sends -Percent of their SMS sign-ins through FirstNet; there is no pilot group,
+                               because narrowing SMS to one would switch it off for everyone else. Start small
+                               (-Activate -Percent 10), then -Expand -Percent 100.
+
+    Users who sign in with the Authenticator app or another method aren't affected: only SMS codes (and voice calls,
+    with -Channel) go through FirstNet. The voice call policy works the same way.
+
     Nothing here needs FirstNet to have access to your tenant. The setup code holds identifiers only (tenant ID,
     endpoint application ID, Function URL, organisation name and your contact address), no secrets.
 .PARAMETER Channel
     Which authentication method policy -Activate and -Expand change: Sms (the default, as before), Voice (the voice
     call policy) or Both. Each channel is backed up to its own file (sms-policy-backup-*.json,
     voice-policy-backup-*.json), and -Rollback reads the channel from the backup, so it needs no -Channel.
-    With Both, both channels use the same pilot group and -Percent. The voice policy's office phone setting
+    With Both, both channels use the same pilot group (for a channel that was off) and -Percent. The voice policy's office phone setting
     (isOfficePhoneAllowed) is left as it is. Voice calls through FirstNet need FirstNet to have switched voice on for
     your organisation; -Evaluate tests the voice path without that, because Microsoft still makes the call.
+.PARAMETER PilotGroup
+    Used by -Activate only when the channel is off in your tenant: the security group that gets SMS (or voice) sign-in,
+    all of it through FirstNet. Created if it doesn't exist. Ignored when the channel is already in use.
+.PARAMETER PilotUsers
+    Users (user@yourdomain) to add to the pilot group. Same rule as -PilotGroup.
 .PARAMETER Percent
-    Share of the channel's sign-ins routed to FirstNet (migrationPercentage). With -Activate it is required only when
-    the channel is already in use in the tenant: the script then keeps the existing users and routes this share to
-    FirstNet, instead of narrowing the channel to the pilot group (which would switch it off for everyone else).
+    Share of the channel's sign-ins routed to FirstNet (migrationPercentage). It applies to all the users who have the
+    channel; it can't pick individual users. With -Activate it is required only when the channel is already in use in
+    the tenant: the script then keeps the existing users and routes this share to FirstNet, instead of narrowing the
+    channel to the pilot group (which would switch it off for everyone else).
     Set it to 100 well before 1 February 2027, when Microsoft retires its own SMS codes and voice calls: sign-ins
     not routed through FirstNet don't fall back to it.
 #>
@@ -215,11 +239,11 @@ function Get-FirstNetActivation {
         if ($Percent) { $provider.migrationPercentage = $Percent }
         $body.state = 'enabled'
         $body.includeTargets = @(New-FirstNetTarget $Channel $GroupId)
-        return @{ Body = $body; Mode = 'pilot-group'; Summary = "$($c.Label) enabled for the pilot group only; $($provider.migrationPercentage)% of its $($c.Noun) sign-ins go through FirstNet." }
+        return @{ Body = $body; Mode = 'pilot-group'; Summary = "$($c.Label) was off here, so it is switched on for the pilot group only; $($provider.migrationPercentage)% of its $($c.Noun) sign-ins go through FirstNet. Nobody else gets $($c.Noun) sign-in, so you choose who uses FirstNet by who is in the group." }
     }
     if (-not $Percent) {
         $who = ($targets | ForEach-Object { if ($_['targetType'] -eq 'group' -and $_['id'] -eq 'all_users') { 'all users' } else { "$($_['targetType']) $($_['id'])" } }) -join ', '
-        throw "$($c.Label) sign-in is already in use here ($who). Narrowing it to a pilot group would switch $($c.Noun) off for everyone else, so this script keeps those users and routes a share of their $($c.Noun) sign-ins to FirstNet instead. Rerun with -Percent (for example -Percent 5)."
+        throw "$($c.Label) sign-in is already in use here ($who). Narrowing it to a pilot group would switch $($c.Noun) off for everyone else, so this script keeps those users and routes a share of their $($c.Noun) sign-ins to FirstNet instead. Microsoft's policy can't send chosen users to FirstNet, only a share. Rerun with -Percent (for example -Percent 10)."
     }
     $provider.migrationPercentage = $Percent
     return @{ Body = $body; Mode = 'existing-targets'; Summary = "$($c.Label) users unchanged; $Percent% of $($c.Noun) sign-ins go through FirstNet, the rest through Microsoft's own $($c.Own), which it retires on 1 February 2027. Widen to 100% before then." }
@@ -475,8 +499,16 @@ function Invoke-FirstNetActivate {
     foreach ($ch in $channels) { Save-FirstNetPolicyBackup $ch $current[$ch] | Out-Null }
     foreach ($ch in $channels) { Set-FirstNetPolicy $ch $changes[$ch].Body }
     $seen = @($(if ($channels -contains 'Sms') { 'SMS' }), $(if ($channels -contains 'Voice') { 'call' })) -join ' and '
-    Write-Host "`nNext: make sure pilot users have a mobile number registered (or a Conditional Access policy requiring MFA for the group), sign in, and tell FirstNet the time. FirstNet sees each $seen in its console." -ForegroundColor Green
-    Write-Host "Widen later with: ./Enable-FirstNetSms.ps1 -Expand$(if ($Channel -ne 'Sms') { " -Channel $Channel" }) -Percent 100 [-AllUsers]"
+    $flag = $(if ($Channel -ne 'Sms') { " -Channel $Channel" })
+    $modes = @($channels | ForEach-Object { $changes[$_].Mode })
+    if ($modes -contains 'pilot-group') {
+        Write-Host "`nNext: make sure the pilot group's users have a mobile number registered (or a Conditional Access policy requiring MFA for the group), sign in, and tell FirstNet the time. FirstNet sees each $seen in its console." -ForegroundColor Green
+        Write-Host "Widen later by adding people to $PilotGroup, or switch it on for everyone (through FirstNet) with: ./Enable-FirstNetSms.ps1 -Expand$flag -AllUsers"
+    }
+    if ($modes -contains 'existing-targets') {
+        Write-Host "`nNext: a share of your users' sign-ins now goes through FirstNet, chosen by Microsoft, not by user. Sign in a few times with a test user, and tell FirstNet the times. FirstNet sees each $seen in its console." -ForegroundColor Green
+        Write-Host "Widen later with: ./Enable-FirstNetSms.ps1 -Expand$flag -Percent 100"
+    }
     foreach ($ch in $channels) { if ($changes[$ch].Body.telecomProviderSettings.migrationPercentage -lt 100) { Write-FirstNetRetirementNote $ch } }
 }
 
