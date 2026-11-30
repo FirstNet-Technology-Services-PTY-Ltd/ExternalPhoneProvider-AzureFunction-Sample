@@ -434,6 +434,11 @@ function Invoke-FirstNetDeploy {
 
     $deployment = Get-FirstNetLatestFile $OutputDirectory 'deployment-*.json' $TenantId
     if (-not $deployment) { throw 'Setup did not finish, so there is no deployment summary. Fix the error above and rerun this script.' }
+    # Microsoft's template sizes instances at 2,048 MB. The Function only relays codes, so 512 MB is plenty, and the
+    # always-ready instance below is billed on its memory: about USD 8 a month at 512 MB instead of about USD 32.
+    Write-Host "`nSizing the Function at 512 MB (keeps its Azure cost to about USD 8 a month)" -ForegroundColor Cyan
+    az functionapp scale config set -g $deployment.resources.resourceGroup -n $deployment.resources.functionApp --instance-memory 512 -o none
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not set the instance memory to 512 MB. Sign-ins still work; the Function costs about USD 32 a month at 2,048 MB. Ask FirstNet.' }
     Write-Host "`nKeeping one Function instance warm (avoids a slow first sign-in)" -ForegroundColor Cyan
     az functionapp scale config always-ready set -g $deployment.resources.resourceGroup -n $deployment.resources.functionApp --settings http=1 -o none
     if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not set always-ready. Ask FirstNet; sign-ins still work but the first one after a quiet period may fail.' }
