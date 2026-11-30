@@ -266,7 +266,7 @@ function Get-FirstNetActivation {
     $provider.migrationPercentage = $Percent
     $summary = "$($c.Label) users unchanged; $Percent% of $($c.Noun) sign-ins go through FirstNet, the rest through Microsoft's own $($c.Own), which it retires on 1 February 2027. Widen to 100% before then."
     if ($Channel -eq 'Voice' -and ($otp = Get-FirstNetVoiceTargets $targets)) {
-        $body.includeTargets = $otp
+        $body.includeTargets = @($otp)
         $summary += ' Their calls change from "press # to approve" to a call that reads out a code to type in, the only kind an external provider can make.'
     }
     return @{ Body = $body; Mode = 'existing-targets'; Summary = $summary }
@@ -288,7 +288,7 @@ function Get-FirstNetExpansion {
         $body.state = 'enabled'
         $body.includeTargets = @(New-FirstNetTarget $Channel 'all_users')
     } elseif ($Channel -eq 'Voice' -and ($otp = Get-FirstNetVoiceTargets $Current['includeTargets'])) {
-        $body.includeTargets = $otp   # voice switched on before 30 Nov 2026 kept voiceApproval: calls never reached FirstNet
+        $body.includeTargets = @($otp)   # voice switched on before 30 Nov 2026 kept voiceApproval: calls never reached FirstNet
     }
     return $body
 }
