@@ -106,19 +106,28 @@ Assert ((Get-FirstNetExpansion -Current $live -Percent 100).'@odata.type' -eq $s
 $a = Get-FirstNetActivation -Channel Voice -Current $off -AppId $app -EndpointUrl $url -GroupId $group
 Assert ($a.Mode -eq 'pilot-group' -and $a.Body.'@odata.type' -eq $voiceType -and $a.Body.state -eq 'enabled') 'voice off: enable it'
 Assert (@($a.Body.includeTargets).Count -eq 1 -and $a.Body.includeTargets[0].id -eq $group -and -not $a.Body.includeTargets[0].ContainsKey('isUsableForSignIn')) 'voice: pilot group target without isUsableForSignIn'
+Assert ($a.Body.includeTargets[0].verificationMode -eq 'voiceOneTimePasscode') 'voice: the pilot group gets one-time passcode calls (voiceApproval never reaches the provider)'
+Assert (-not (Get-FirstNetActivation -Current $off -AppId $app -EndpointUrl $url -GroupId $group).Body.includeTargets[0].ContainsKey('verificationMode')) 'SMS targets have no verificationMode'
 $p = $a.Body.telecomProviderSettings
 Assert ($p.url -eq $url -and $p.appId -eq $app -and $p.migrationPercentage -eq 100 -and -not $p.isEvaluationModeEnabled) 'voice: FirstNet endpoint, live, 100%'
 Assert ($a.Summary -match 'voice' -and $a.Summary -cnotmatch 'SMS') 'voice summary does not talk about SMS'
 Assert ((Get-FirstNetActivation -Channel Voice -Current $off -AppId $app -EndpointUrl $url -GroupId $group -Evaluate).Body.telecomProviderSettings.isEvaluationModeEnabled) 'voice: -Evaluate sets evaluation mode'
 Assert-Throws { Get-FirstNetActivation -Channel Voice -Current $inUse -AppId $app -EndpointUrl $url -GroupId $group } 'switch voice off for everyone else.*-Percent'
 $a = Get-FirstNetActivation -Channel Voice -Current $inUse -AppId $app -EndpointUrl $url -Percent 5
-Assert ($a.Mode -eq 'existing-targets' -and -not $a.Body.ContainsKey('includeTargets') -and $a.Body.telecomProviderSettings.migrationPercentage -eq 5) 'voice in use: targets untouched, 5%'
+Assert ($a.Mode -eq 'existing-targets' -and $a.Body.telecomProviderSettings.migrationPercentage -eq 5) 'voice in use: 5%'
+Assert (@($a.Body.includeTargets).Count -eq 1 -and $a.Body.includeTargets[0].id -eq 'all_users' -and $a.Body.includeTargets[0].verificationMode -eq 'voiceOneTimePasscode') 'voice in use: same users, switched to one-time passcode calls'
+Assert ($a.Summary -match 'reads out a code') 'voice in use: the plan says the call changes'
+$inUseOtp = @{ state = 'enabled'; includeTargets = @(@{ targetType = 'group'; id = 'all_users'; verificationMode = 'voiceOneTimePasscode' }); telecomProviderSettings = $null }
+Assert (-not (Get-FirstNetActivation -Channel Voice -Current $inUseOtp -AppId $app -EndpointUrl $url -Percent 5).Body.ContainsKey('includeTargets')) 'voice in use with passcode calls already: targets untouched'
 Assert ($a.Summary -match 'voice calls, which it retires on 1 February 2027' -and $a.Summary -cnotmatch 'SMS') 'voice plan names the retirement of Microsoft''s voice calls'
 Assert-Throws { Get-FirstNetActivation -Channel Voice -Current $other -AppId $app -EndpointUrl $url -Percent 5 } '^Voice is already routed to another provider'
 Assert-Throws { Get-FirstNetExpansion -Channel Voice -Current $off -Percent 50 } 'not active for voice.*-Activate -Channel Voice first'
 $e = Get-FirstNetExpansion -Channel Voice -Current $live -Percent 100 -AllUsers
 Assert ($e.'@odata.type' -eq $voiceType -and $e.telecomProviderSettings.migrationPercentage -eq 100 -and -not $e.telecomProviderSettings.isEvaluationModeEnabled) 'voice expand to 100%'
-Assert ($e.includeTargets[0].id -eq 'all_users' -and -not $e.includeTargets[0].ContainsKey('isUsableForSignIn')) 'voice all users target'
+Assert ($e.includeTargets[0].id -eq 'all_users' -and -not $e.includeTargets[0].ContainsKey('isUsableForSignIn') -and $e.includeTargets[0].verificationMode -eq 'voiceOneTimePasscode') 'voice all users target, passcode calls'
+$liveApproval = @{ state = 'enabled'; includeTargets = @(@{ targetType = 'group'; id = $group; isRegistrationRequired = $false; verificationMode = 'voiceApproval' }); telecomProviderSettings = @{ url = $url; appId = $app; isEvaluationModeEnabled = $false; migrationPercentage = 100 } }
+$e = Get-FirstNetExpansion -Channel Voice -Current $liveApproval -Percent 100
+Assert ($e.includeTargets[0].id -eq $group -and $e.includeTargets[0].verificationMode -eq 'voiceOneTimePasscode' -and -not $e.ContainsKey('state')) 'voice expand fixes a voiceApproval pilot group (set up before 30 Nov 2026)'
 
 # --- voice rollback: the backup says which policy it is
 $voiceBackup = @{
@@ -131,6 +140,8 @@ Assert ((Get-FirstNetBackupChannel @{ id = 'Voice'; state = 'enabled' }) -eq 'Vo
 $rb = Get-FirstNetRollbackBody $voiceBackup
 Assert ($rb.'@odata.type' -eq $voiceType -and $rb.state -eq 'enabled' -and -not $rb.ContainsKey('isOfficePhoneAllowed')) 'voice rollback body'
 Assert ($rb.includeTargets[0].Keys.Count -eq 3) 'voice rollback keeps only the target''s own fields'
+$voiceBackup.includeTargets[0].verificationMode = 'voiceApproval'
+Assert ((Get-FirstNetRollbackBody $voiceBackup).includeTargets[0].verificationMode -eq 'voiceApproval') 'voice rollback restores the verification mode'
 Assert-Throws { Get-FirstNetBackupChannel @{ '@odata.type' = '#microsoft.graph.fido2AuthenticationMethodConfiguration' } } 'not an SMS or voice policy'
 
 Write-Host 'FirstNet enablement tests passed.' -ForegroundColor Green

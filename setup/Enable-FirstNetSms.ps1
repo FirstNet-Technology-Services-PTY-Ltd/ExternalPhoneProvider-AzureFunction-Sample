@@ -210,11 +210,29 @@ function Test-FirstNetPolicyInUse {
 }
 
 function New-FirstNetTarget {
-    <# An includeTargets entry. isUsableForSignIn exists only on SMS targets (SMS sign-in); voice targets don't have it. #>
+    <#
+    An includeTargets entry. isUsableForSignIn exists only on SMS targets (SMS sign-in). Voice targets need
+    verificationMode voiceOneTimePasscode: a call that reads out a code, which Entra hands to the external provider.
+    The default, voiceApproval ("press # to approve"), is Microsoft's own call and never reaches FirstNet (the sign-in
+    fails with 399287 where Microsoft's telephony is blocked; CYOT test tenant, 30 Nov 2026).
+    #>
     param([Parameter(Mandatory)] [string] $Channel, [Parameter(Mandatory)] [string] $Id)
     $target = @{ targetType = 'group'; id = $Id; isRegistrationRequired = $false }
     if ($Channel -eq 'Sms') { $target.isUsableForSignIn = $true }
+    if ($Channel -eq 'Voice') { $target.verificationMode = 'voiceOneTimePasscode' }
     return $target
+}
+
+function Get-FirstNetVoiceTargets {
+    <# The voice policy's targets with verificationMode voiceOneTimePasscode, or $null if they all have it already. #>
+    param([object[]] $Targets)
+    $targets = @($Targets | Where-Object { $_ })
+    if (-not $targets -or -not @($targets | Where-Object { $_['verificationMode'] -ne 'voiceOneTimePasscode' })) { return $null }
+    return @(foreach ($t in $targets) {
+        $item = @{ targetType = $t['targetType']; id = $t['id']; verificationMode = 'voiceOneTimePasscode' }
+        if ($t.ContainsKey('isRegistrationRequired')) { $item.isRegistrationRequired = $t['isRegistrationRequired'] }
+        $item
+    })
 }
 
 function Get-FirstNetActivation {
@@ -246,7 +264,12 @@ function Get-FirstNetActivation {
         throw "$($c.Label) sign-in is already in use here ($who). Narrowing it to a pilot group would switch $($c.Noun) off for everyone else, so this script keeps those users and routes a share of their $($c.Noun) sign-ins to FirstNet instead. Microsoft's policy can't send chosen users to FirstNet, only a share. Rerun with -Percent (for example -Percent 10)."
     }
     $provider.migrationPercentage = $Percent
-    return @{ Body = $body; Mode = 'existing-targets'; Summary = "$($c.Label) users unchanged; $Percent% of $($c.Noun) sign-ins go through FirstNet, the rest through Microsoft's own $($c.Own), which it retires on 1 February 2027. Widen to 100% before then." }
+    $summary = "$($c.Label) users unchanged; $Percent% of $($c.Noun) sign-ins go through FirstNet, the rest through Microsoft's own $($c.Own), which it retires on 1 February 2027. Widen to 100% before then."
+    if ($Channel -eq 'Voice' -and ($otp = Get-FirstNetVoiceTargets $targets)) {
+        $body.includeTargets = $otp
+        $summary += ' Their calls change from "press # to approve" to a call that reads out a code to type in, the only kind an external provider can make.'
+    }
+    return @{ Body = $body; Mode = 'existing-targets'; Summary = $summary }
 }
 
 function Get-FirstNetExpansion {
@@ -264,6 +287,8 @@ function Get-FirstNetExpansion {
     if ($AllUsers) {
         $body.state = 'enabled'
         $body.includeTargets = @(New-FirstNetTarget $Channel 'all_users')
+    } elseif ($Channel -eq 'Voice' -and ($otp = Get-FirstNetVoiceTargets $Current['includeTargets'])) {
+        $body.includeTargets = $otp   # voice switched on before 30 Nov 2026 kept voiceApproval: calls never reached FirstNet
     }
     return $body
 }
@@ -284,7 +309,7 @@ function Get-FirstNetRollbackBody {
     param([Parameter(Mandatory)] [hashtable] $Backup)
     $targets = @(foreach ($t in @($Backup['includeTargets'] | Where-Object { $_ })) {
         $item = @{ targetType = $t['targetType']; id = $t['id'] }
-        foreach ($k in 'isRegistrationRequired', 'isUsableForSignIn') { if ($t.ContainsKey($k)) { $item[$k] = $t[$k] } }
+        foreach ($k in 'isRegistrationRequired', 'isUsableForSignIn', 'verificationMode') { if ($t.ContainsKey($k)) { $item[$k] = $t[$k] } }
         $item
     })
     return @{
@@ -503,7 +528,7 @@ function Invoke-FirstNetActivate {
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     foreach ($ch in $channels) { Save-FirstNetPolicyBackup $ch $current[$ch] | Out-Null }
     foreach ($ch in $channels) { Set-FirstNetPolicy $ch $changes[$ch].Body }
-    $seen = @($(if ($channels -contains 'Sms') { 'SMS' }), $(if ($channels -contains 'Voice') { 'call' })) -join ' and '
+    $seen = @($(if ($channels -contains 'Sms') { 'SMS' }), $(if ($channels -contains 'Voice') { 'call' }) | Where-Object { $_ }) -join ' and '
     $flag = $(if ($Channel -ne 'Sms') { " -Channel $Channel" })
     $modes = @($channels | ForEach-Object { $changes[$_].Mode })
     if ($modes -contains 'pilot-group') {
