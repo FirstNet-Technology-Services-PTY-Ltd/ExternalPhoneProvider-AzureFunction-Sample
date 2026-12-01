@@ -121,6 +121,8 @@ $script:FirstNetChannels = @{
     }
 }
 $script:SetupCodePrefix = 'FNSMS1.'
+# How a tenant makes its pilot users use MFA. Conditional Access needs Entra ID P1; the others are free.
+$script:MfaReminder = 'Your pilot users must be asked for MFA: per-user MFA (Entra admin center > Users > Per-user MFA > Enable, then Enforce) or security defaults, or a Conditional Access policy if you have Entra ID P1.'
 $script:ProviderId = 'firstnet'
 
 # ------------------------------------------------------------------------------------------------ pure helpers
@@ -192,11 +194,18 @@ function Get-FirstNetRegionCheck {
 }
 
 function Get-FirstNetLicenceCheck {
+    <#
+    True when the tenant has an enabled Microsoft 365 or Office 365 plan (one with Exchange Online, SharePoint Online or
+    Teams in it, as Business Basic and up have), false when it has none, $null when it can't tell (no SKU list).
+    It only warns: FirstNet SMS and voice work without Entra ID P1 or P2 (docs/LICENCE-TEST.md in entra-sms, 1 Dec 2026:
+    a new tenant with Business Basic only and security defaults).
+    #>
     param([object[]] $Skus)
-    foreach ($sku in @($Skus)) {
+    if ($null -eq $Skus) { return $null }
+    foreach ($sku in @($Skus | Where-Object { $_ })) {
         if ($sku.capabilityStatus -ne 'Enabled') { continue }
         foreach ($plan in @($sku.servicePlans)) {
-            if ($plan.servicePlanName -in @('AAD_PREMIUM', 'AAD_PREMIUM_P2') -and $plan.provisioningStatus -ne 'Disabled') { return $true }
+            if ($plan.servicePlanName -match '^(EXCHANGE_S_|SHAREPOINT|TEAMS1$|O365_)' -and $plan.provisioningStatus -ne 'Disabled') { return $true }
         }
     }
     return $false
@@ -216,14 +225,17 @@ function Test-FirstNetPolicyInUse {
 
 function New-FirstNetTarget {
     <#
-    An includeTargets entry. isUsableForSignIn exists only on SMS targets (SMS sign-in). Voice targets need
+    An includeTargets entry. SMS targets get isUsableForSignIn false: true switches on Microsoft's SMS *sign-in* (a phone
+    number and a texted code instead of a password), which MFA doesn't need, and Graph refuses it in tenants created
+    after Microsoft's SMS sign-in cutoff ("SMS sign-in cannot be enabled for tenants created after the SMS sign-in cutoff
+    date", fnentrademo, 1 Dec 2026). Voice targets have no such field; they need
     verificationMode voiceOneTimePasscode: a call that reads out a code, which Entra hands to the external provider.
     The default, voiceApproval ("press # to approve"), is Microsoft's own call and never reaches FirstNet (the sign-in
     fails with 399287 where Microsoft's telephony is blocked; CYOT test tenant, 30 Nov 2026).
     #>
     param([Parameter(Mandatory)] [string] $Channel, [Parameter(Mandatory)] [string] $Id)
     $target = @{ targetType = 'group'; id = $Id; isRegistrationRequired = $false }
-    if ($Channel -eq 'Sms') { $target.isUsableForSignIn = $true }
+    if ($Channel -eq 'Sms') { $target.isUsableForSignIn = $false }
     if ($Channel -eq 'Voice') { $target.verificationMode = 'voiceOneTimePasscode' }
     return $target
 }
@@ -395,6 +407,11 @@ function Invoke-FirstNetAz {
     return ($output -join "`n") | ConvertFrom-Json -AsHashtable
 }
 
+function Write-FirstNetWarn {
+    param([string] $Text)
+    Write-Host "  [WARN] $Text" -ForegroundColor Yellow
+}
+
 function Write-FirstNetCheck {
     param([bool] $Ok, [string] $Text, [string] $Fix)
     if ($Ok) { Write-Host "  [ OK ] $Text" -ForegroundColor Green }
@@ -477,8 +494,13 @@ function Invoke-FirstNetDeploy {
     if (-not $SkipChecks) {
         Write-Host "`nChecking prerequisites" -ForegroundColor Cyan
         $ok = $true
-        $skus = (Invoke-FirstNetAz rest --method GET --url 'https://graph.microsoft.com/v1.0/subscribedSkus?$select=skuPartNumber,capabilityStatus,servicePlans')['value']
-        $ok = (Write-FirstNetCheck (Get-FirstNetLicenceCheck $skus) 'Microsoft Entra ID P1 or P2' 'Users who get SMS or voice MFA through FirstNet need Entra ID P1 or P2.') -and $ok
+        $skus = $null
+        try { $skus = @((Invoke-FirstNetAz rest --method GET --url 'https://graph.microsoft.com/v1.0/subscribedSkus?$select=skuPartNumber,capabilityStatus,servicePlans')['value']) } catch { }
+        $licence = Get-FirstNetLicenceCheck $skus
+        if ($licence) { Write-FirstNetCheck $true 'Microsoft 365 or Office 365 plan' | Out-Null }
+        elseif ($null -eq $licence) { Write-FirstNetWarn 'Could not read your licences. You need a Microsoft 365 or Office 365 plan (Business Basic or higher); carrying on.' }
+        else { Write-FirstNetWarn 'No Microsoft 365 or Office 365 plan found (Business Basic or higher). Entra ID P1 or P2 is not needed; carrying on.' }
+        Write-Host "         $($script:MfaReminder)" -ForegroundColor Yellow
         $roles = @((Invoke-FirstNetAz rest --method GET --url 'https://graph.microsoft.com/v1.0/me/memberOf/microsoft.graph.directoryRole?$select=displayName')['value'] | ForEach-Object { $_['displayName'] })
         $roleCheck = Get-FirstNetRoleCheck $roles
         $ok = (Write-FirstNetCheck $roleCheck.Ok 'Directory roles' "Missing: $($roleCheck.Missing -join '; '). If you use PIM, activate the roles first.") -and $ok
@@ -614,7 +636,7 @@ function Invoke-FirstNetActivate {
     $flag = $(if ($Channel -ne 'Sms') { " -Channel $Channel" })
     $modes = @($channels | ForEach-Object { $changes[$_].Mode })
     if ($modes -contains 'pilot-group') {
-        Write-Host "`nNext: make sure the pilot group's users have a mobile number registered (or a Conditional Access policy requiring MFA for the group), sign in, and tell FirstNet the time. FirstNet sees each $seen in its console." -ForegroundColor Green
+        Write-Host "`nNext: make sure the pilot group's users have a mobile number registered and are asked for MFA: per-user MFA (Entra admin center > Users > Per-user MFA > Enable, then Enforce), or a Conditional Access policy requiring MFA for the group if you have Entra ID P1. Then sign in, and tell FirstNet the time. FirstNet sees each $seen in its console." -ForegroundColor Green
         Write-Host "Widen later by adding people to $PilotGroup, or switch it on for everyone (through FirstNet) with: ./Enable-FirstNetSms.ps1 -Expand$flag -AllUsers"
     }
     if ($modes -contains 'existing-targets') {

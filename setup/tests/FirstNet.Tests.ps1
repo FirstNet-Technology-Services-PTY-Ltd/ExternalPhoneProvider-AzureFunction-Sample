@@ -37,8 +37,17 @@ Assert (-not (Get-FirstNetOwnerCheck @()).Ok) 'no Owner fails'
 $o = Get-FirstNetOwnerCheck @(@{ condition = "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})))" })
 Assert (-not $o.Ok -and $o.Reason -match 'assign all roles') 'a constrained Owner fails with the fix (31 Oct finding)'
 Assert (Get-FirstNetOwnerCheck @(@{ condition = 'x' }, @{ condition = $null })).Ok 'one unconstrained Owner is enough'
-Assert (Get-FirstNetLicenceCheck @(@{ capabilityStatus = 'Enabled'; servicePlans = @(@{ servicePlanName = 'EXCHANGE_S_STANDARD'; provisioningStatus = 'Success' }, @{ servicePlanName = 'AAD_PREMIUM'; provisioningStatus = 'Success' }) })) 'P1 inside a suite counts'
-Assert (-not (Get-FirstNetLicenceCheck @(@{ capabilityStatus = 'Suspended'; servicePlans = @(@{ servicePlanName = 'AAD_PREMIUM_P2'; provisioningStatus = 'Success' }) }))) 'a suspended SKU does not count'
+# Licences only warn (Sean, 1 Dec 2026: Entra ID P1 or P2 is not required; Business Basic with security defaults works)
+$basic = @{ skuPartNumber = 'Microsoft_365_Business_Basic_(no Teams)'; capabilityStatus = 'Enabled'; servicePlans = @(@{ servicePlanName = 'EXCHANGE_S_STANDARD'; provisioningStatus = 'Success' }, @{ servicePlanName = 'SHAREPOINTSTANDARD'; provisioningStatus = 'Success' }) }
+Assert ((Get-FirstNetLicenceCheck @($basic)) -eq $true) 'Business Basic without P1 is a Microsoft 365 plan (fnentrademo, 1 Dec 2026)'
+Assert ((Get-FirstNetLicenceCheck @(@{ capabilityStatus = 'Enabled'; servicePlans = @(@{ servicePlanName = 'EXCHANGE_S_STANDARD'; provisioningStatus = 'Success' }, @{ servicePlanName = 'AAD_PREMIUM'; provisioningStatus = 'Success' }) })) -eq $true) 'a suite with P1 counts too'
+Assert ((Get-FirstNetLicenceCheck @(@{ capabilityStatus = 'Suspended'; servicePlans = $basic.servicePlans })) -eq $false) 'a suspended SKU does not count'
+Assert ((Get-FirstNetLicenceCheck @(@{ capabilityStatus = 'Enabled'; servicePlans = @(@{ servicePlanName = 'FLOW_FREE'; provisioningStatus = 'Success' }) })) -eq $false) 'a free Power Automate SKU is not a Microsoft 365 plan'
+Assert ((Get-FirstNetLicenceCheck @()) -eq $false) 'no SKUs: no plan'
+Assert ($null -eq (Get-FirstNetLicenceCheck $null)) 'no SKU list: cannot tell'
+$deploySrc = Get-Content -Raw (Join-Path $PSScriptRoot '..' 'Enable-FirstNetSms.ps1')
+Assert ($deploySrc -notmatch "Write-FirstNetCheck \(Get-FirstNetLicenceCheck") 'the licence check never fails the prerequisites'
+Assert ($script:MfaReminder -match 'per-user MFA.*Enable, then Enforce' -and $script:MfaReminder -match 'security defaults' -and $script:MfaReminder -match 'Conditional Access.*Entra ID P1') 'MFA reminder: per-user MFA or security defaults, Conditional Access only with P1'
 Assert (Get-FirstNetRegionCheck @('East US', 'South Africa North') 'southafricanorth') 'region names match without spaces or case'
 Assert (Get-FirstNetRegionCheck @('southafricanorth') 'southafricanorth') 'region matches as one value (1 Nov live run: a string reached [bool])'
 Assert (-not (Get-FirstNetRegionCheck @('eastus') 'southafricanorth')) 'missing region fails'
@@ -52,6 +61,8 @@ Assert (@($a.Body.includeTargets).Count -eq 1 -and $a.Body.includeTargets[0].id 
 Assert ($a.Body.telecomProviderSettings.migrationPercentage -eq 100 -and -not $a.Body.telecomProviderSettings.isEvaluationModeEnabled) 'live, 100%'
 Assert ((Get-FirstNetActivation -Current $off -AppId $app -EndpointUrl $url -GroupId $group -Evaluate).Body.telecomProviderSettings.isEvaluationModeEnabled) '-Evaluate sets evaluation mode'
 Assert ($a.Summary -match 'was off here' -and $a.Summary -match 'who is in the group') 'SMS off: the plan says the group decides who uses FirstNet'
+Assert ($a.Body.includeTargets[0].ContainsKey('isUsableForSignIn') -and $a.Body.includeTargets[0].isUsableForSignIn -eq $false) 'new SMS targets do not switch on SMS sign-in (Graph refuses it in new tenants, fnentrademo 1 Dec 2026)'
+
 
 # --- activation: SMS already in use -> never narrow it; require -Percent
 $inUse = @{ state = 'enabled'; includeTargets = @(@{ targetType = 'group'; id = 'all_users' }); telecomProviderSettings = $null }
@@ -76,6 +87,7 @@ $e = Get-FirstNetExpansion -Current $live -Percent 100
 Assert ($e.telecomProviderSettings.migrationPercentage -eq 100 -and -not $e.telecomProviderSettings.isEvaluationModeEnabled -and -not $e.ContainsKey('includeTargets')) 'percent only'
 $e = Get-FirstNetExpansion -Current $live -AllUsers
 Assert ($e.includeTargets[0].id -eq 'all_users' -and $e.telecomProviderSettings.migrationPercentage -eq 25) 'all users keeps the percentage'
+Assert ($e.includeTargets[0].isUsableForSignIn -eq $false) '-Expand -AllUsers does not switch on SMS sign-in either'
 
 # --- rollback restores exactly the saved state, without read-only fields
 $backup = @{

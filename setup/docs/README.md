@@ -731,6 +731,17 @@ A new customer needs two runs. The first, `./Enable-FirstNetSms.ps1`, deploys th
 code and numbered next steps: email the code to FirstNet; FirstNet emails back when it's approved; then run
 `./Enable-FirstNetSms.ps1 -Activate -Channel Both`, which asks who to start with when the pilot group is empty.
 
+**Prerequisites for FirstNet customers.** Any Microsoft 365 or Office 365 plan (Business Basic or higher); Entra ID
+P1 or P2 isn't needed. The script's licence check only warns, and carries on if it can't read the licences. Users
+need MFA switched on: per-user MFA (Entra admin center > Users > Per-user MFA > Enable, then Enforce) or security
+defaults, or Conditional Access if the tenant has P1. FirstNet tested this on 1 December 2026 in a new tenant with
+Business Basic only and security defaults.
+
+**SMS targets don't switch on SMS sign-in.** New SMS targets get `isUsableForSignIn: false`. `true` switches on
+Microsoft's SMS *sign-in* (a phone number and texted code instead of a password), which MFA doesn't need, and Graph
+refuses it in tenants created after Microsoft's cutoff: `400 badRequest: "SMS sign-in cannot be enabled for tenants
+created after the SMS sign-in cutoff date."` `-Rollback` still restores whatever value a backup holds.
+
 It handles one channel per policy, SMS by default:
 
 | Run | Policy changed |
