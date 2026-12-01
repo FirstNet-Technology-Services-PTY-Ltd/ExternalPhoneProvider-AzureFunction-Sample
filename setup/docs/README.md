@@ -726,6 +726,11 @@ step. It writes only the fields that Microsoft's Graph beta reference now docume
 both the [SMS](https://learn.microsoft.com/en-us/graph/api/resources/smsauthenticationmethodconfiguration?view=graph-rest-beta)
 and [voice](https://learn.microsoft.com/en-us/graph/api/resources/voiceauthenticationmethodconfiguration?view=graph-rest-beta)
 method configurations (see [telecomProviderSettings](https://learn.microsoft.com/en-us/graph/api/resources/telecomprovidersettings?view=graph-rest-beta)).
+
+A new customer needs two runs. The first, `./Enable-FirstNetSms.ps1`, deploys the Function and ends with a setup
+code and numbered next steps: email the code to FirstNet; FirstNet emails back when it's approved; then run
+`./Enable-FirstNetSms.ps1 -Activate -Channel Both`, which asks who to start with when the pilot group is empty.
+
 It handles one channel per policy, SMS by default:
 
 | Run | Policy changed |
@@ -741,7 +746,11 @@ their sign-ins goes to the provider (`migrationPercentage`); nothing sends chose
 to Microsoft. So `-Activate` works in one of two ways:
 
 - **The channel is off:** it's switched on for the pilot group only (`-PilotGroup`, default `FirstNet-SMS-Pilot`;
-  `-PilotUsers` adds members), all through FirstNet. The group decides who uses FirstNet. Widen it by adding members,
+  `-PilotUsers` adds members), all through FirstNet. The group decides who uses FirstNet. If the group is still empty
+  (no `-PilotUsers`, or none of them found), `-Activate` asks for one or more user addresses (comma-separated), adds the ones it
+  finds (by sign-in name, or by email address), warns about the rest and carries on; it asks again if it found none.
+  Pressing Enter without an address, or a non-interactive run (`pwsh -NonInteractive`, piped input), stops with the
+  old message and changes no policy. People added to the group later get FirstNet with no rerun. Widen it by adding members,
   or with `-Expand -AllUsers`.
 - **The channel is already in use:** its users are kept and `-Percent` of their sign-ins go through FirstNet. There's
   no pilot group, and you can't choose which users land in that share. Widen it with `-Expand -Percent 100`.
