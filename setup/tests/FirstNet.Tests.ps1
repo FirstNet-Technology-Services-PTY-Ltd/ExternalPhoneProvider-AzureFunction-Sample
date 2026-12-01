@@ -144,4 +144,37 @@ $voiceBackup.includeTargets[0].verificationMode = 'voiceApproval'
 Assert ((Get-FirstNetRollbackBody $voiceBackup).includeTargets[0].verificationMode -eq 'voiceApproval') 'voice rollback restores the verification mode'
 Assert-Throws { Get-FirstNetBackupChannel @{ '@odata.type' = '#microsoft.graph.fido2AuthenticationMethodConfiguration' } } 'not an SMS or voice policy'
 
+# --- an empty pilot group: ask who to start with instead of stopping (1 Dec 2026: a new tenant needed a third run)
+Assert ((@(ConvertFrom-FirstNetUserList ' a@contoso.com, b@contoso.com;c@contoso.com  A@contoso.com ') -join '|') -eq 'a@contoso.com|b@contoso.com|c@contoso.com') 'typed addresses: commas, semicolons or spaces, each once'
+Assert (@(ConvertFrom-FirstNetUserList '').Count -eq 0 -and @(ConvertFrom-FirstNetUserList ' , ').Count -eq 0 -and @(ConvertFrom-FirstNetUserList $null).Count -eq 0) 'nothing typed is no users'
+$directory = @{ 'lindiwe@contoso.com' = 'u1'; 'pieter@contoso.com' = 'u2' }
+$script:added = @()
+$addFake = { param($users) foreach ($u in $users) { if ($directory.ContainsKey($u)) { $script:added += $u; $u } } }
+$pilot = { param([string[]] $Answers, [string[]] $Members, [bool] $Interactive = $true)
+    $script:answers = [System.Collections.Generic.Queue[string]]::new([string[]]@($Answers)); $script:asked = 0; $script:added = @()
+    Complete-FirstNetPilotGroup -GroupName 'FirstNet-SMS-Pilot' -Members $Members -What 'SMS and voice' -Interactive $Interactive `
+        -Ask { $script:asked++; if ($script:answers.Count) { $script:answers.Dequeue() } else { '' } } -AddUsers $addFake 6>$null
+}
+$m = @(& $pilot -Members @('existing@contoso.com') -Answers @('lindiwe@contoso.com'))
+Assert (($m -join ',') -eq 'existing@contoso.com' -and $script:asked -eq 0) 'a group with members: nobody is asked'
+$m = @(& $pilot -Answers @('lindiwe@contoso.com, nobody@contoso.com,pieter@contoso.com'))
+Assert (($m -join ',') -eq 'lindiwe@contoso.com,pieter@contoso.com' -and $script:asked -eq 1) 'empty group: the users found are added, the rest skipped, and it carries on'
+Assert (($script:added -join ',') -eq 'lindiwe@contoso.com,pieter@contoso.com') 'only found users are added'
+$m = @(& $pilot -Answers @('nobody@contoso.com', 'pieter@contoso.com'))
+Assert (($m -join ',') -eq 'pieter@contoso.com' -and $script:asked -eq 2) 'nobody found: it asks again'
+Assert-Throws { & $pilot -Answers @('') } 'pilot group FirstNet-SMS-Pilot has no members.*-PilotUsers'
+Assert-Throws { & $pilot -Answers @('nobody@contoso.com', '') } 'has no members'
+Assert-Throws { & $pilot -Answers @('x@contoso.com', 'y@contoso.com', 'z@contoso.com', 'lindiwe@contoso.com') } 'has no members'
+Assert ($script:asked -eq 3) 'it gives up after three tries'
+Assert-Throws { & $pilot -Answers @('lindiwe@contoso.com') -Interactive $false } 'has no members.*-PilotUsers user@yourdomain\) and rerun'
+Assert ($script:asked -eq 0) 'not interactive: no prompt, it stops as before'
+Assert ((Test-FirstNetInteractive) -is [bool]) 'interactive check returns a yes or no'
+
+# --- the first run ends with numbered next steps
+$steps = @(Get-FirstNetNextSteps) -join "`n"
+Assert ($steps -match '1\. Email the setup code' -and $steps -match '2\. FirstNet .*emails you when it is approved' -and $steps -match '3\. Then') 'next steps are numbered: email, approval, activate'
+Assert ($steps -match '\./Enable-FirstNetSms\.ps1 -Activate -Channel Both' -and $steps -match 'asks who to start with') 'next steps give the activate command and say it asks who to start with'
+Assert ($steps -match 'those people only' -and $steps -match 'FirstNet-SMS-Pilot' -and $steps -match 'later get it too.*\n.*no need to run the script again') 'next steps: only the pilot group, and later members need no rerun'
+Assert ((@(Get-FirstNetNextSteps -PilotGroup 'MFA-Pilot') -join ' ') -match 'the group MFA-Pilot') 'next steps name a custom pilot group'
+
 Write-Host 'FirstNet enablement tests passed.' -ForegroundColor Green

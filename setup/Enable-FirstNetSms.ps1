@@ -4,13 +4,16 @@
     Turn on FirstNet SMS MFA, and optionally voice call MFA (Microsoft Entra ID external phone provider), in your
     tenant.
 .DESCRIPTION
-    Run in Azure Cloud Shell (PowerShell) as your tenant's administrator. Four steps, each a separate run:
+    Run in Azure Cloud Shell (PowerShell) as your tenant's administrator. Two runs turn it on; the others are for later:
 
       ./Enable-FirstNetSms.ps1                 Check prerequisites, deploy Microsoft's Function with the FirstNet
-                                               adapter (Setup-Epp.ps1), keep one instance warm, print a setup code.
-                                               Email the setup code to FirstNet.
-      ./Enable-FirstNetSms.ps1 -Activate       After FirstNet confirms: back up the SMS policy and start sending SMS
-                                               codes through FirstNet (see WHO GETS FIRSTNET below).
+                                               adapter (Setup-Epp.ps1), keep one instance warm, print a setup code
+                                               and the next steps. Email the setup code to FirstNet.
+      ./Enable-FirstNetSms.ps1 -Activate -Channel Both
+                                               After FirstNet emails you that it's approved: back up the policies
+                                               and start sending SMS codes and voice calls through FirstNet (see
+                                               WHO GETS FIRSTNET below). If the pilot group is empty, it asks who
+                                               to start with.
       ./Enable-FirstNetSms.ps1 -Expand -Percent 100 [-AllUsers]
                                                Widen the rollout.
       ./Enable-FirstNetSms.ps1 -Rollback <backup.json>
@@ -31,8 +34,9 @@
     (Entra admin center > Authentication methods > Policies > SMS):
 
       SMS sign-in is off       You choose the users. -Activate switches SMS on for the pilot group only
-                               (FirstNet-SMS-Pilot, or -PilotGroup), all of it through FirstNet. Add people with
-                               -PilotUsers or by adding them to the group. To widen it, add more people, or run
+                               (FirstNet-SMS-Pilot, or -PilotGroup), all of it through FirstNet. If the group is
+                               empty, -Activate asks who to start with (or give -PilotUsers). People added to the
+                               group later get FirstNet with no rerun. To widen it, add more people, or run
                                -Expand -AllUsers to switch SMS on for everyone, through FirstNet.
       SMS is already in use    You choose a percentage, not users. -Activate keeps the users who have SMS today and
       (for example all users)  sends -Percent of their SMS sign-ins through FirstNet; there is no pilot group,
@@ -55,7 +59,8 @@
     Used by -Activate only when the channel is off in your tenant: the security group that gets SMS (or voice) sign-in,
     all of it through FirstNet. Created if it doesn't exist. Ignored when the channel is already in use.
 .PARAMETER PilotUsers
-    Users (user@yourdomain) to add to the pilot group. Same rule as -PilotGroup.
+    Users (user@yourdomain) to add to the pilot group. Same rule as -PilotGroup. Without it, an empty pilot group makes
+    -Activate ask for addresses (comma-separated); a non-interactive run stops instead.
 .PARAMETER Percent
     Share of the channel's sign-ins routed to FirstNet (migrationPercentage). It applies to all the users who have the
     channel; it can't pick individual users. With -Activate it is required only when the channel is already in use in
@@ -293,6 +298,67 @@ function Get-FirstNetExpansion {
     return $body
 }
 
+function ConvertFrom-FirstNetUserList {
+    <# The addresses typed at the "who to start with" prompt: split on commas, semicolons or spaces, trimmed, each once. #>
+    param([string] $Text)
+    $seen = @{}
+    return @(foreach ($u in ("$Text" -split '[,;\s]+')) {
+        if ($u -and -not $seen.ContainsKey($u.ToLowerInvariant())) { $seen[$u.ToLowerInvariant()] = $true; $u }
+    })
+}
+
+function Complete-FirstNetPilotGroup {
+    <#
+    Makes sure the pilot group has someone in it before -Activate switches a channel on for that group only. Returns
+    the members' addresses. When the group is empty it asks who to start with (interactive sessions only), adds the
+    users it finds (AddUsers returns those), and asks again if it found none. Nothing typed, or no one to ask: it stops.
+    #>
+    param([Parameter(Mandatory)] [string] $GroupName, [string[]] $Members, [string] $What = 'SMS',
+          [bool] $Interactive, [scriptblock] $Ask, [scriptblock] $AddUsers, [int] $Attempts = 3)
+    $members = @($Members | Where-Object { $_ })
+    if ($members) { return $members }
+    $empty = "The pilot group $GroupName has no members. Add one or two test users (-PilotUsers user@yourdomain) and rerun."
+    if (-not $Interactive) { throw $empty }
+    Write-Host "`nWho should start with FirstNet?" -ForegroundColor Cyan
+    Write-Host "  $($What.Substring(0, 1).ToUpperInvariant() + $What.Substring(1)) sign-in is off in your tenant, so it is switched on only for the group"
+    Write-Host "  $GroupName, all of it through FirstNet. The group is empty: enter one or two test users to start with."
+    Write-Host '  People you add to the group later (Entra admin center > Groups) get FirstNet too, with no need to rerun this.'
+    for ($try = 1; $try -le $Attempts; $try++) {
+        $typed = @(ConvertFrom-FirstNetUserList (& $Ask))
+        if (-not $typed) { throw $empty }
+        $found = @(& $AddUsers $typed | Where-Object { $_ })
+        if ($found) { return $found }
+        if ($try -lt $Attempts) { Write-Host 'None of those users were found. Check the addresses (user@yourdomain) and try again, or press Enter to stop.' -ForegroundColor Yellow }
+    }
+    throw $empty
+}
+
+function Get-FirstNetNextSteps {
+    <# What the administrator does after the first (deploy) run, in plain words. #>
+    param([string] $PilotGroup = 'FirstNet-SMS-Pilot')
+    return @(
+        'Next steps:'
+        '  1. Email the setup code above to FirstNet. It holds no passwords or secrets.'
+        '  2. FirstNet checks it and emails you when it is approved, for SMS and voice calls. Until then FirstNet'
+        '     refuses your sign-ins'' codes.'
+        '  3. Then open Cloud Shell again and run:'
+        ''
+        '       ./Enable-FirstNetSms.ps1 -Activate -Channel Both'
+        ''
+        '     It asks who to start with: enter one or two users'' addresses. SMS and voice sign-in then go through'
+        "     FirstNet for those people only (the group $PilotGroup). People you add to that group later get it too,"
+        '     with no need to run the script again.'
+        '     If SMS sign-in is already on for your users, Microsoft can only send a share of their sign-ins to FirstNet,'
+        '     not chosen people. The script tells you so; then add -Percent 10 to start with 10% of their sign-ins.'
+    )
+}
+
+function Test-FirstNetInteractive {
+    <# True when someone can answer a prompt: not pwsh -NonInteractive, and input isn't piped in. #>
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { return $false }
+    return -not @([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' })
+}
+
 function Get-FirstNetBackupChannel {
     <# Which policy a backup holds: from its @odata.type or id. Backups made before -Channel existed are SMS. #>
     param([Parameter(Mandatory)] [hashtable] $Backup)
@@ -479,8 +545,24 @@ function Show-FirstNetSetupCode {
     $code = ConvertTo-FirstNetSetupCode $Deployment -Organization $org -Contact $contact -Region $Region
     Write-Host "`nSetup finished. Email this setup code to FirstNet (it contains no secrets):" -ForegroundColor Green
     Write-Host "`n$code`n"
-    Write-Host "It holds: tenant $($Deployment.tenantId), app $($Deployment.applicationId), $($Deployment.endpointUrl), $org, $contact."
-    Write-Host 'When FirstNet confirms, run: ./Enable-FirstNetSms.ps1 -Activate'
+    Write-Host "It holds: tenant $($Deployment.tenantId), app $($Deployment.applicationId), $($Deployment.endpointUrl), $org, $contact.`n"
+    Get-FirstNetNextSteps | ForEach-Object { Write-Host $_ -ForegroundColor $(if ($_ -eq 'Next steps:') { 'Cyan' } else { 'White' }) }
+}
+
+function Add-FirstNetPilotUsers {
+    <# Adds users to the pilot group by sign-in name, or by email address if that differs. Returns the ones found. #>
+    param([Parameter(Mandatory)] [string] $GroupId, [string[]] $Users)
+    foreach ($upn in @($Users | Where-Object { $_ })) {
+        $uid = az ad user show --id $upn --query id -o tsv 2>$null
+        if (-not $uid) { $uid = az ad user list --filter "mail eq '$($upn.Replace("'", "''"))'" --query '[0].id' -o tsv 2>$null }
+        if (-not $uid) { Write-Warning "User $upn not found; skipped."; continue }
+        if ((az ad group member check --group $GroupId --member-id $uid --query value -o tsv) -ne 'true') {
+            az ad group member add --group $GroupId --member-id $uid | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Could not add $upn to the pilot group; skipped."; continue }
+            Write-Host "  added $upn"
+        }
+        $upn
+    }
 }
 
 function Invoke-FirstNetActivate {
@@ -497,22 +579,22 @@ function Invoke-FirstNetActivate {
     $current = @{}
     foreach ($ch in $channels) { $current[$ch] = Get-FirstNetPolicy $ch }
     $groupId = $null
-    if (@($channels | Where-Object { -not (Test-FirstNetPolicyInUse $current[$_]) })) {
+    $offChannels = @($channels | Where-Object { -not (Test-FirstNetPolicyInUse $current[$_]) })
+    if ($offChannels) {
         $groupId = (az ad group show --group $PilotGroup --query id -o tsv 2>$null)
         if (-not $groupId) {
             Write-Host "Creating security group $PilotGroup"
             $groupId = az ad group create --display-name $PilotGroup --mail-nickname ($PilotGroup -replace '[^A-Za-z0-9]', '') --query id -o tsv
             if (-not $groupId) { throw "Could not create group $PilotGroup." }
         }
-        foreach ($upn in $PilotUsers) {
-            $uid = az ad user show --id $upn --query id -o tsv 2>$null
-            if (-not $uid) { Write-Warning "User $upn not found; skipped."; continue }
-            az ad group member check --group $groupId --member-id $uid --query value -o tsv | ForEach-Object {
-                if ($_ -ne 'true') { az ad group member add --group $groupId --member-id $uid | Out-Null; Write-Host "  added $upn" }
-            }
-        }
+        $null = Add-FirstNetPilotUsers $groupId $PilotUsers
         $members = @(Invoke-FirstNetAz ad group member list --group $groupId --query '[].userPrincipalName')
-        if (-not $members) { throw "The pilot group $PilotGroup has no members. Add one or two test users (-PilotUsers user@yourdomain) and rerun." }
+        # An empty group: ask who to start with, instead of stopping and needing another run.
+        $members = @(Complete-FirstNetPilotGroup -GroupName $PilotGroup -Members $members `
+            -What (@($offChannels | ForEach-Object { $script:FirstNetChannels[$_].Noun }) -join ' and ') `
+            -Interactive (Test-FirstNetInteractive) `
+            -Ask { Read-Host 'User addresses, separated by commas (Enter to stop)' } `
+            -AddUsers { param($users) Add-FirstNetPilotUsers $groupId $users })
         Write-Host "Pilot group $PilotGroup ($groupId): $($members -join ', ')"
     }
     # Work out every channel's change before touching any, so a refusal leaves both policies as they are.
