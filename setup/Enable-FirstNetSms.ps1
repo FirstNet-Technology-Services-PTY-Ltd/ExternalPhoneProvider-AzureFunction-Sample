@@ -18,6 +18,13 @@
                                                Widen the rollout.
       ./Enable-FirstNetSms.ps1 -Rollback <backup.json>
                                                Put the policy saved in that backup back exactly as it was.
+      ./Enable-FirstNetSms.ps1 -MicrosoftCodes -Channel Both
+                                               For a gap, for example between a pilot and going live: keep the same
+                                               people on SMS and voice sign-in (the pilot group stays), but with
+                                               Microsoft's own codes instead of FirstNet's, until Microsoft retires
+                                               them on 1 February 2027. Switch back with -Activate -Percent 100.
+                                               -Rollback instead puts the policy back exactly as it was before
+                                               FirstNet, so a method that was off is switched off again.
 
     Add -Channel Voice (or -Channel Both) to -Activate and -Expand to do the same for voice calls. The same Function
     serves both channels, so voice needs no second deployment or setup code:
@@ -49,7 +56,7 @@
     Nothing here needs FirstNet to have access to your tenant. The setup code holds identifiers only (tenant ID,
     endpoint application ID, Function URL, organisation name and your contact address), no secrets.
 .PARAMETER Channel
-    Which authentication method policy -Activate and -Expand change: Sms (the default, as before), Voice (the voice
+    Which authentication method policy -Activate, -Expand and -MicrosoftCodes change: Sms (the default, as before), Voice (the voice
     call policy) or Both. Each channel is backed up to its own file (sms-policy-backup-*.json,
     voice-policy-backup-*.json), and -Rollback reads the channel from the backup, so it needs no -Channel.
     With Both, both channels use the same pilot group (for a channel that was off) and -Percent. The voice policy's office phone setting
@@ -94,9 +101,12 @@ param(
 
     [Parameter(ParameterSetName = 'Activate')]
     [Parameter(ParameterSetName = 'Expand')]
+    [Parameter(ParameterSetName = 'Microsoft')]
     [ValidateSet('Sms', 'Voice', 'Both')] [string] $Channel = 'Sms',
 
     [Parameter(ParameterSetName = 'Rollback', Mandatory)] [string] $Rollback,
+
+    [Parameter(ParameterSetName = 'Microsoft', Mandatory)] [switch] $MicrosoftCodes,
 
     [string] $OutputDirectory = (Join-Path $HOME 'firstnet-sms'),
     [string] $SourceRepository = 'FirstNet-Technology-Services-PTY-Ltd/ExternalPhoneProvider-AzureFunction-Sample',
@@ -294,7 +304,10 @@ function Get-FirstNetExpansion {
           [ValidateSet('Sms', 'Voice')] [string] $Channel = 'Sms')
     $c = $script:FirstNetChannels[$Channel]
     $provider = $Current['telecomProviderSettings']
-    if (-not $provider -or -not $provider['url']) { throw "FirstNet is not active for $($c.Noun) yet. Run -Activate$($c.Flag) first." }
+    if (-not $provider -or -not $provider['url']) {
+        if (Test-FirstNetPolicyInUse $Current) { throw "$($c.Label) codes come from Microsoft now (for example after -MicrosoftCodes). Run -Activate$($c.Flag) -Percent 100 to send them through FirstNet again, with the same people." }
+        throw "FirstNet is not active for $($c.Noun) yet. Run -Activate$($c.Flag) first."
+    }
     if (-not $Percent -and -not $AllUsers) { throw 'Say what to widen: -Percent <1-100>, -AllUsers, or both.' }
     $settings = @{
         url = $provider['url']; appId = $provider['appId']; isEvaluationModeEnabled = $false
@@ -308,6 +321,28 @@ function Get-FirstNetExpansion {
         $body.includeTargets = @($otp)   # voice switched on before 30 Nov 2026 kept voiceApproval: calls never reached FirstNet
     }
     return $body
+}
+
+function Get-FirstNetMicrosoftCodes {
+    <#
+    -MicrosoftCodes for one channel: take FirstNet's Function off the policy and leave its state and targets alone, so
+    the same people (a pilot group too) keep the method with Microsoft's own codes, for a gap such as between a pilot
+    and going live. Unlike -Rollback, a method that was off before FirstNet stays on. Returns @{ Body; Summary }, or
+    @{ Skip } when there's nothing to change. Switching back is -Activate -Percent 100 (the method is in use then, so
+    its people are kept).
+    #>
+    param([Parameter(Mandatory)] [hashtable] $Current, [Parameter(Mandatory)] [string] $EndpointUrl,
+          [ValidateSet('Sms', 'Voice')] [string] $Channel = 'Sms')
+    $c = $script:FirstNetChannels[$Channel]
+    if (-not (Test-FirstNetPolicyInUse $Current)) { return @{ Skip = "$($c.Label) sign-in is off here, so there's nothing to change." } }
+    $provider = $Current['telecomProviderSettings']
+    if (-not $provider -or -not $provider['url']) { return @{ Skip = "$($c.Label) codes already come from Microsoft." } }
+    if ($provider['url'] -ne $EndpointUrl) { return @{ Skip = "$($c.Label) codes go to another provider ($($provider['url'])), not this FirstNet setup; nothing was changed." } }
+    $who = (@($Current['includeTargets'] | Where-Object { $_ }) | ForEach-Object { if ($_['id'] -eq 'all_users') { 'all users' } else { "$($_['targetType']) $($_['id'])" } }) -join ', '
+    return @{
+        Body = @{ '@odata.type' = $c.ODataType; telecomProviderSettings = $null }
+        Summary = "$($c.Label) sign-in stays on for $who, with Microsoft's own $($c.Own) instead of FirstNet's until Microsoft retires them on 1 February 2027."
+    }
 }
 
 function ConvertFrom-FirstNetUserList {
@@ -675,6 +710,29 @@ function Invoke-FirstNetExpand {
     }
 }
 
+function Invoke-FirstNetMicrosoftCodes {
+    $deployment = Get-FirstNetLatestFile $OutputDirectory 'deployment-*.json' $null
+    if (-not $deployment) { throw "No FirstNet deployment found in $OutputDirectory." }
+    $channels = @(Get-FirstNetChannels $Channel)
+    Connect-FirstNetGraph $deployment.tenantId
+    $current = @{}; $changes = [ordered]@{}
+    foreach ($ch in $channels) {
+        $current[$ch] = Get-FirstNetPolicy $ch
+        $plan = Get-FirstNetMicrosoftCodes -Channel $ch -Current $current[$ch] -EndpointUrl $deployment.endpointUrl
+        if ($plan.ContainsKey('Skip')) { Write-Host $plan.Skip; continue }
+        $changes[$ch] = $plan
+        Write-Host "`nPlan: $($plan.Summary)" -ForegroundColor Cyan
+    }
+    if (-not $changes.Count) { return }
+    Write-Host 'Microsoft retires its own SMS codes and voice calls on 1 February 2027. In some tenants, often newer ones, Microsoft can''t send them at all and those sign-ins fail with error 399287: try it with one user first, and make sure people also have another method, such as the Microsoft Authenticator app.' -ForegroundColor Yellow
+    if (-not (Confirm-FirstNet $(if ($changes.Count -gt 1) { 'Apply these changes?' } else { 'Apply this change?' }))) { return }
+    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    foreach ($ch in $changes.Keys) { Save-FirstNetPolicyBackup $ch $current[$ch] | Out-Null }
+    foreach ($ch in $changes.Keys) { Set-FirstNetPolicy $ch $changes[$ch].Body }
+    $flag = $(if ($Channel -ne 'Sms') { " -Channel $Channel" })
+    Write-Host "`nFirstNet sends no codes for you while this is on. To switch back to FirstNet, with the same people: ./Enable-FirstNetSms.ps1 -Activate$flag -Percent 100" -ForegroundColor Green
+}
+
 function Invoke-FirstNetRollback {
     $backup = Get-Content -LiteralPath $Rollback -Raw | ConvertFrom-Json -AsHashtable
     $ch = Get-FirstNetBackupChannel $backup
@@ -697,4 +755,5 @@ switch ($PSCmdlet.ParameterSetName) {
     'Activate' { Invoke-FirstNetActivate }
     'Expand' { Invoke-FirstNetExpand }
     'Rollback' { Invoke-FirstNetRollback }
+    'Microsoft' { Invoke-FirstNetMicrosoftCodes }
 }

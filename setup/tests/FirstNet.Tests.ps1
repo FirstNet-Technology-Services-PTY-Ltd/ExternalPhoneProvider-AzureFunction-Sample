@@ -156,6 +156,27 @@ $voiceBackup.includeTargets[0].verificationMode = 'voiceApproval'
 Assert ((Get-FirstNetRollbackBody $voiceBackup).includeTargets[0].verificationMode -eq 'voiceApproval') 'voice rollback restores the verification mode'
 Assert-Throws { Get-FirstNetBackupChannel @{ '@odata.type' = '#microsoft.graph.fido2AuthenticationMethodConfiguration' } } 'not an SMS or voice policy'
 
+# --- -MicrosoftCodes: the same people keep the method, with Microsoft's codes (a gap between a pilot and going live)
+$pilotLive = @{ state = 'enabled'; includeTargets = @(@{ targetType = 'group'; id = $group; isRegistrationRequired = $false; isUsableForSignIn = $false })
+    telecomProviderSettings = @{ url = $url; appId = $app; isEvaluationModeEnabled = $false; migrationPercentage = 100 } }
+$m = Get-FirstNetMicrosoftCodes -Current $pilotLive -EndpointUrl $url
+Assert ($m.Body.'@odata.type' -eq $smsType -and $m.Body.ContainsKey('telecomProviderSettings') -and $null -eq $m.Body.telecomProviderSettings) 'only the provider is taken off'
+Assert (-not $m.Body.ContainsKey('state') -and -not $m.Body.ContainsKey('includeTargets')) 'state and targets are left alone, so the pilot group keeps SMS'
+Assert (($m.Body | ConvertTo-Json -Depth 5) -match '"telecomProviderSettings":\s*null') 'the PATCH sends telecomProviderSettings null'
+Assert ($m.Summary -match "group $group" -and $m.Summary -match '1 February 2027') 'the plan names who keeps it and the retirement date'
+$m = Get-FirstNetMicrosoftCodes -Channel Voice -Current $pilotLive -EndpointUrl $url
+Assert ($m.Body.'@odata.type' -eq $voiceType -and $m.Summary -match 'voice calls' -and $m.Summary -cnotmatch 'SMS') 'voice: voice odata type and wording'
+Assert ((Get-FirstNetMicrosoftCodes -Current $off -EndpointUrl $url).ContainsKey('Skip')) 'a method that is off: nothing to change'
+Assert ((Get-FirstNetMicrosoftCodes -Current $inUse -EndpointUrl $url).Skip -match 'already come from Microsoft') 'already Microsoft: nothing to change'
+Assert ((Get-FirstNetMicrosoftCodes -Current $other -EndpointUrl $url).Skip -match 'another provider') 'another provider is left alone'
+$afterMicrosoft = @{ state = 'enabled'; includeTargets = $pilotLive.includeTargets; telecomProviderSettings = $null }
+Assert-Throws { Get-FirstNetExpansion -Current $afterMicrosoft -Percent 100 } 'come from Microsoft now.*-Activate -Percent 100'
+$back = Get-FirstNetActivation -Current $afterMicrosoft -AppId $app -EndpointUrl $url -Percent 100
+Assert ($back.Mode -eq 'existing-targets' -and -not $back.Body.ContainsKey('includeTargets') -and $back.Body.telecomProviderSettings.migrationPercentage -eq 100) 'switching back with -Activate -Percent 100 keeps the pilot group'
+$microsoftParam = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'MicrosoftCodes' }
+Assert ($microsoftParam) '-MicrosoftCodes exists'
+Assert (@($channelParam.Attributes | Where-Object { $_.TypeName.Name -eq 'Parameter' -and ($_.NamedArguments | Where-Object { $_.ArgumentName -eq 'ParameterSetName' -and $_.Argument.Value -eq 'Microsoft' }) }).Count -eq 1) '-Channel works with -MicrosoftCodes'
+
 # --- an empty pilot group: ask who to start with instead of stopping (1 Dec 2026: a new tenant needed a third run)
 Assert ((@(ConvertFrom-FirstNetUserList ' a@contoso.com, b@contoso.com;c@contoso.com  A@contoso.com ') -join '|') -eq 'a@contoso.com|b@contoso.com|c@contoso.com') 'typed addresses: commas, semicolons or spaces, each once'
 Assert (@(ConvertFrom-FirstNetUserList '').Count -eq 0 -and @(ConvertFrom-FirstNetUserList ' , ').Count -eq 0 -and @(ConvertFrom-FirstNetUserList $null).Count -eq 0) 'nothing typed is no users'
