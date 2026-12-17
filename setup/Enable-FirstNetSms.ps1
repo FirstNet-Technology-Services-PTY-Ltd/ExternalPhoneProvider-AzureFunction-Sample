@@ -55,6 +55,29 @@
 
     Nothing here needs FirstNet to have access to your tenant. The setup code holds identifiers only (tenant ID,
     endpoint application ID, Function URL, organisation name and your contact address), no secrets.
+
+    YOUR ORGANISATION'S NAMING AND TAGS
+    If your Azure Policy sets how resources are named or tagged, give the names and tags on the first run:
+
+      ./Enable-FirstNetSms.ps1 -Location southafricanorth -ResourceNames @{
+          resourceGroup = 'rg-plat01-san-fnsms'; functionApp = 'func-plat01-san-fnsms'; hostingPlan = 'asp-plat01-san-fnsms'
+          applicationInsights = 'appi-plat01-san-fnsms'; keyVault = 'kv-plat01-san-fnsms'; storageAccount = 'stsanfnsmsplat01'
+          logAnalytics = 'law-plat01-fnsms'; outboundIdentity = 'id-plat01-fnsms' } `
+        -Tags @{ CostCentre = 'IT-123'; Owner = 'it@contoso.com' } -ApplicationDisplayName 'FirstNet SMS endpoint'
+
+    Names you leave out come from -ResourcePrefix. Add -UseExistingResourceGroup to deploy into a resource group your
+    platform team has already made (the group itself isn't changed). A rerun reuses the names and tags of the run
+    before, so you don't have to give them again.
+.PARAMETER ResourceNames
+    Exact Azure resource names: a hashtable with any of resourceGroup, functionApp, hostingPlan, storageAccount,
+    keyVault, logAnalytics, applicationInsights and outboundIdentity. Each is checked against Azure's rules before
+    anything is created. Storage account, Key Vault and Function App names must be unused across Azure.
+.PARAMETER Tags
+    Your own tags (a hashtable), put on every resource and on a resource group the setup creates.
+.PARAMETER UseExistingResourceGroup
+    Deploy into an existing resource group (named in -ResourceNames, or from the prefix) without changing it.
+.PARAMETER ApplicationDisplayName
+    Display name of the new endpoint app registration in Microsoft Entra ID (otherwise it asks, default EPP Application).
 .PARAMETER Channel
     Which authentication method policy -Activate, -Expand and -MicrosoftCodes change: Sms (the default, as before), Voice (the voice
     call policy) or Both. Each channel is backed up to its own file (sms-policy-backup-*.json,
@@ -83,6 +106,10 @@ param(
     [Parameter(ParameterSetName = 'Deploy')] [string] $Location = 'southafricanorth',
     [Parameter(ParameterSetName = 'Deploy')] [ValidatePattern('^[a-z][a-z0-9]{1,7}$')] [string] $ResourcePrefix = 'fnetsms',
     [Parameter(ParameterSetName = 'Deploy')] [string] $ApplicationId,
+    [Parameter(ParameterSetName = 'Deploy')] [hashtable] $ResourceNames,
+    [Parameter(ParameterSetName = 'Deploy')] [hashtable] $Tags,
+    [Parameter(ParameterSetName = 'Deploy')] [switch] $UseExistingResourceGroup,
+    [Parameter(ParameterSetName = 'Deploy')] [string] $ApplicationDisplayName,
     [Parameter(ParameterSetName = 'Deploy')] [switch] $SkipChecks,
 
     [Parameter(ParameterSetName = 'Code', Mandatory)] [switch] $SetupCode,
@@ -110,7 +137,7 @@ param(
 
     [string] $OutputDirectory = (Join-Path $HOME 'firstnet-sms'),
     [string] $SourceRepository = 'FirstNet-Technology-Services-PTY-Ltd/ExternalPhoneProvider-AzureFunction-Sample',
-    [string] $SourceRef = '5f2ea2847e693622f1e56e7af44c7b7f5d0aadfd',
+    [string] $SourceRef = '4f11505589318134bddbfd3f78cd500427e80bab',
     [string] $PackageReleaseTag = 'epp-packages-1-1-javascript'
 )
 $ErrorActionPreference = 'Stop'
@@ -155,6 +182,13 @@ function ConvertTo-FirstNetSetupCode {
     $json = $value | ConvertTo-Json -Compress
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
     return $script:SetupCodePrefix + $b64
+}
+
+function ConvertTo-FirstNetHashtable {
+    param($Object)
+    $table = @{}
+    foreach ($p in $Object.PSObject.Properties) { $table[$p.Name] = [string]$p.Value }
+    return $table
 }
 
 function Get-FirstNetLatestFile {
@@ -568,7 +602,19 @@ function Invoke-FirstNetDeploy {
     elseif ($previous) {
         Write-Host "Reusing the endpoint app from the previous run: $($previous.applicationId)" -ForegroundColor Yellow
         $setupArgs.ApplicationId = $previous.applicationId; $setupArgs.ResourcePrefix = $previous.resourcePrefix
+        # Its names, tags and resource group choice too, unless this run gives them.
+        if (-not $ResourceNames -and $previous.PSObject.Properties['customResourceNames'] -and $previous.customResourceNames) {
+            $ResourceNames = ConvertTo-FirstNetHashtable $previous.customResourceNames
+        }
+        if (-not $Tags -and $previous.PSObject.Properties['tags'] -and $previous.tags) { $Tags = ConvertTo-FirstNetHashtable $previous.tags }
+        if (-not $UseExistingResourceGroup -and $previous.PSObject.Properties['useExistingResourceGroup'] -and $previous.useExistingResourceGroup) {
+            $UseExistingResourceGroup = [switch]$true
+        }
     }
+    if ($ResourceNames -and $ResourceNames.Count) { $setupArgs.ResourceNames = $ResourceNames }
+    if ($Tags -and $Tags.Count) { $setupArgs.Tags = $Tags }
+    if ($UseExistingResourceGroup) { $setupArgs.UseExistingResourceGroup = $true }
+    if ($ApplicationDisplayName) { $setupArgs.ApplicationDisplayName = $ApplicationDisplayName }
     $setupPath = Join-Path $OutputDirectory 'Setup-Epp.ps1'
     Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$SourceRepository/$SourceRef/setup/Setup-Epp.ps1" -OutFile $setupPath
     Write-Host "`nRunning Microsoft's setup with FirstNet's settings. Review its plan and answer Y to deploy." -ForegroundColor Cyan
