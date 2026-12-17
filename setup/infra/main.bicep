@@ -19,21 +19,29 @@ param servicePlan string = 'EP1'
 @allowed([1, 2])
 param tokenVersion int
 
-resource resourceGroup 'Microsoft.Resources/resourceGroups@2024-03-01' = {
+@description('The organisation\'s own tags, on every resource and on a resource group the setup creates. The setup\'s tags win.')
+param extraTags object = {}
+
+@description('Deploy into an existing resource group, without creating or changing the group itself.')
+param useExistingResourceGroup bool = false
+
+resource resourceGroup 'Microsoft.Resources/resourceGroups@2024-03-01' = if (!useExistingResourceGroup) {
   name: resourceNames.resourceGroup
   location: location
-  tags: {
+  tags: union(extraTags, {
     managedBy: 'EPP-Setup'
     eppApplicationId: applicationId
     eppLanguage: language
     eppServicePlan: servicePlan
-  }
+  })
 }
 
 module endpoint 'resources.bicep' = {
   name: 'epp-endpoint'
-  scope: resourceGroup
+  scope: az.resourceGroup(resourceNames.resourceGroup)
+  dependsOn: [resourceGroup]
   params: {
+    extraTags: extraTags
     resourceNames: resourceNames
     location: location
     tenantId: tenantId
@@ -49,7 +57,7 @@ module endpoint 'resources.bicep' = {
   }
 }
 
-output resourceGroupName string = resourceGroup.name
+output resourceGroupName string = resourceNames.resourceGroup
 output functionAppName string = endpoint.outputs.functionAppName
 output storageAccountName string = endpoint.outputs.storageAccountName
 output keyVaultName string = endpoint.outputs.keyVaultName

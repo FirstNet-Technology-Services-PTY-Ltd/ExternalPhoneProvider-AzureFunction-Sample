@@ -35,6 +35,15 @@
     and rejects a conflicting value. Omit to use the detected route.
 .PARAMETER ResourcePrefix
     Interactive resource-name prefix, defaulting to epp on Enter. Required for unattended setup.
+.PARAMETER ResourceNames
+    Exact Azure resource names (hashtable: resourceGroup, functionApp, hostingPlan, storageAccount, keyVault,
+    logAnalytics, applicationInsights, outboundIdentity); the rest come from -ResourcePrefix.
+.PARAMETER Tags
+    Your own tags (hashtable) on every resource and on a resource group the setup creates.
+.PARAMETER UseExistingResourceGroup
+    Deploy into an existing resource group without changing the group itself.
+.PARAMETER ApplicationDisplayName
+    Display name for a new endpoint app registration.
 .PARAMETER InstallPrerequisites
     Install the Azure CLI Bicep component after explicit opt-in. The Graph SDK is not required.
 .PARAMETER ForceAuthentication
@@ -67,6 +76,10 @@ param(
     [string] $Provider,
     [string] $EndpointRegion,
     [string] $ResourcePrefix,
+    [Collections.IDictionary] $ResourceNames,
+    [Collections.IDictionary] $Tags,
+    [switch] $UseExistingResourceGroup,
+    [string] $ApplicationDisplayName,
     [string] $Language = 'javascript',
     [string] $ServicePlan,
     [ValidateSet('Create', 'Reuse', 'Replace')]

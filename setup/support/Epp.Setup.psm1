@@ -384,8 +384,59 @@ function ConvertTo-EppProviderSettings {
     }
 }
 
+# Azure's own naming rules for each resource the setup creates (FirstNet, Dec 2026), so a name an organisation's
+# naming policy requires can be given exactly (-ResourceNames). Global names (storage, Key Vault, Function App) must also
+# be unused across Azure; Azure refuses a taken one at deployment.
+$script:EppResourceNameRules = [ordered]@{
+    resourceGroup = @{ Pattern = '^[A-Za-z0-9._()-]{0,89}[A-Za-z0-9_()-]$'; Hint = '1-90 letters, digits, ., _, -, ( or ), not ending with .' }
+    functionApp = @{ Pattern = '^[A-Za-z0-9](?:[A-Za-z0-9]|-(?!-)){0,38}[A-Za-z0-9]$'; Hint = '2-40 letters, digits or single hyphens, starting and ending with a letter or digit (unique across Azure; the endpoint URL must stay within 100 bytes)' }
+    hostingPlan = @{ Pattern = '^[A-Za-z0-9-]{1,60}$'; Hint = '1-60 letters, digits or hyphens' }
+    storageAccount = @{ Pattern = '^[a-z0-9]{3,24}$'; Hint = '3-24 lowercase letters or digits (unique across Azure)' }
+    keyVault = @{ Pattern = '^[A-Za-z](?:[A-Za-z0-9]|-(?!-)){1,22}[A-Za-z0-9]$'; Hint = '3-24 letters, digits or single hyphens, starting with a letter, not ending with a hyphen (unique across Azure)' }
+    logAnalytics = @{ Pattern = '^[A-Za-z0-9][A-Za-z0-9-]{2,61}[A-Za-z0-9]$'; Hint = '4-63 letters, digits or hyphens, starting and ending with a letter or digit' }
+    applicationInsights = @{ Pattern = '^[A-Za-z0-9._()-]{1,255}$'; Hint = '1-255 letters, digits, ., _, -, ( or )' }
+    outboundIdentity = @{ Pattern = '^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$'; Hint = '3-128 letters, digits, - or _, starting with a letter or digit' }
+}
+# Tags the setup itself sets and reads: an organisation's own tags (-Tags) may not replace them.
+$script:EppReservedTags = @('managedBy', 'eppApplicationId', 'eppLanguage', 'eppServicePlan', 'firstnetSetupRun')
+
+function ConvertTo-EppResourceNameOverrides {
+    param([Collections.IDictionary] $ResourceNames)
+
+    $result = [ordered]@{}
+    if (-not $ResourceNames) { return $result }
+    foreach ($key in @($ResourceNames.Keys)) {
+        $rule = $script:EppResourceNameRules.Keys | Where-Object { $_ -ieq [string]$key } | Select-Object -First 1
+        if (-not $rule) { throw "Unknown resource name key '$key'. Use: $($script:EppResourceNameRules.Keys -join ', ')." }
+        $value = ([string]$ResourceNames[$key]).Trim()
+        if ($value -cnotmatch $script:EppResourceNameRules[$rule].Pattern) {
+            throw "Invalid $rule name '$value': use $($script:EppResourceNameRules[$rule].Hint)."
+        }
+        $result[$rule] = $value
+    }
+    return $result
+}
+
+function ConvertTo-EppTags {
+    param([Collections.IDictionary] $Tags)
+
+    $result = [ordered]@{}
+    if (-not $Tags) { return $result }
+    if ($Tags.Count -gt 40) { throw 'Give at most 40 tags: Azure allows 50 on a resource, and the setup sets its own.' }
+    foreach ($key in @($Tags.Keys)) {
+        $name = ([string]$key).Trim()
+        $value = [string]$Tags[$key]
+        if (-not $name -or $name.Length -gt 512 -or $name -match '[<>%&\\?/\x00-\x1f]') { throw "Invalid tag name '$name': 1-512 characters, without < > % & \ ? /." }
+        if ($script:EppReservedTags | Where-Object { $_ -ieq $name }) { throw "The tag '$name' is set by the setup itself; choose another name." }
+        if ($value.Length -gt 256 -or $value -match '[\x00-\x1f]') { throw "Invalid value for tag '$name': at most 256 characters." }
+        $result[$name] = $value
+    }
+    return $result
+}
+
 function Get-EppResourceNames {
-    param([string] $SubscriptionId, [string] $ApplicationId, [string] $ResourcePrefix, [switch] $PendingApplication)
+    param([string] $SubscriptionId, [string] $ApplicationId, [string] $ResourcePrefix, [switch] $PendingApplication,
+        [Collections.IDictionary] $Overrides)
 
     if ($ResourcePrefix -cnotmatch '^[a-z][a-z0-9]{1,7}$') { throw 'ResourcePrefix must be 2-8 lowercase letters/digits, starting with a letter.' }
     $SubscriptionId = ConvertTo-EppGuid $SubscriptionId
@@ -399,7 +450,7 @@ function Get-EppResourceNames {
         try { $suffix = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))) -replace '-', '').Substring(0, 8).ToLowerInvariant() }
         finally { $sha.Dispose() }
     }
-    return [ordered]@{
+    $names = [ordered]@{
         resourceGroup = "$ResourcePrefix-epp-rg-$suffix"
         functionApp = "$ResourcePrefix-epp-func-$suffix"
         storageAccount = "${ResourcePrefix}eppsa$suffix"
@@ -409,6 +460,8 @@ function Get-EppResourceNames {
         applicationInsights = "$ResourcePrefix-epp-insights-$suffix"
         outboundIdentity = "$ResourcePrefix-epp-outbound-$suffix"
     }
+    foreach ($entry in (ConvertTo-EppResourceNameOverrides $Overrides).GetEnumerator()) { $names[$entry.Key] = $entry.Value }
+    return $names
 }
 
 function Test-EppAnimationEnabled {
@@ -1271,11 +1324,23 @@ function Assert-EppResourceGroup {
 
     $null = ConvertTo-EppGuid $Inputs.ApplicationId
     $groupExists = Invoke-EppAz group exists --name $Names.resourceGroup --subscription $Inputs.SubscriptionId --output tsv
+    if ($Inputs['UseExistingResourceGroup']) {
+        # An organisation's own resource group (-UseExistingResourceGroup): the setup deploys into it and never changes
+        # the group itself (its tags, location or locks). Another EPP application's group is still refused.
+        if ($groupExists -ne 'true') { throw "Resource group '$($Names.resourceGroup)' doesn't exist. Create it first, or leave out -UseExistingResourceGroup." }
+        $tags = Invoke-EppAz group show --name $Names.resourceGroup --subscription $Inputs.SubscriptionId --query tags --output json |
+            ConvertFrom-Json -AsHashtable
+        if ($tags -and $tags['managedBy'] -eq 'EPP-Setup' -and $tags['eppApplicationId'] -and $tags['eppApplicationId'] -ne $Inputs.ApplicationId) {
+            throw "Resource group '$($Names.resourceGroup)' belongs to another EPP application ($($tags['eppApplicationId']))."
+        }
+        Assert-EppExistingServicePlan -Inputs $Inputs -Names $Names -Tags $(if ($tags) { $tags } else { @{} })
+        return
+    }
     if ($groupExists -eq 'true') {
         $tags = Invoke-EppAz group show --name $Names.resourceGroup --subscription $Inputs.SubscriptionId --query tags --output json |
             ConvertFrom-Json -AsHashtable
         if (-not $tags -or $tags['eppApplicationId'] -ne $Inputs.ApplicationId -or $tags['managedBy'] -ne 'EPP-Setup') {
-            throw "Resource group '$($Names.resourceGroup)' is not owned by this EPP application. Choose another prefix; existing resources will not be adopted."
+            throw "Resource group '$($Names.resourceGroup)' is not owned by this EPP application. Choose another prefix or resource group name, or deploy into it with -UseExistingResourceGroup; existing resources will not be adopted."
         }
         if ($tags['eppLanguage'] -and $tags['eppLanguage'] -ne $Inputs.Language) {
             throw "This prefix already hosts '$($tags['eppLanguage'])'. Use a different prefix for '$($Inputs.Language)' instead of switching a running app's runtime."
@@ -1449,8 +1514,12 @@ function Show-EppPlan {
     Write-Host "Setup source: $($Inputs.SourceBaseUri)"
 
     Write-Host "`nAzure resources and configuration" -ForegroundColor Cyan
-    Get-EppResourceRows -Names $Names -ServicePlan $Inputs.ServicePlan |
-        Format-Table Resource, Name, Description -AutoSize | Out-String -Width 240 | Write-Host
+    $rows = Get-EppResourceRows -Names $Names -ServicePlan $Inputs.ServicePlan
+    if ($Inputs['UseExistingResourceGroup']) { $rows[0].Description = 'Your existing resource group. The setup deploys into it and does not change the group itself.' }
+    $rows | Format-Table Resource, Name, Description -AutoSize | Out-String -Width 240 | Write-Host
+    if ($Inputs['Tags'] -and $Inputs.Tags.Count) {
+        Write-Host "Your tags on every resource$(if (-not $Inputs['UseExistingResourceGroup']) { ' and the resource group' }): $(($Inputs.Tags.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; ')"
+    }
     if ($Inputs['NewApplicationDisplayName'] -and -not $Inputs['ApplicationId']) {
         Write-Host '  - <app-id-hash> is a name placeholder, not an actual resource name. The new client ID determines the eight-character suffix after approval.'
         Write-Host '  - Final resource names and ownership are checked before Azure resource deployment. Reruns use the new client ID and this same prefix.'
@@ -2441,9 +2510,10 @@ function Invoke-EppDeployment {
         $Context.Application = $application
         Write-Host "`nCreated app registration: $($application.DisplayName)" -ForegroundColor Cyan
         Write-Host "Application (client) ID: $($Inputs.ApplicationId)"
-        Write-Host "For reruns, use -ApplicationId '$($Inputs.ApplicationId)' -ResourcePrefix '$($Inputs.ResourcePrefix)' instead of creating another application." -ForegroundColor Yellow
+        Write-Host "For reruns, use -ApplicationId '$($Inputs.ApplicationId)' -ResourcePrefix '$($Inputs.ResourcePrefix)'$(if ($Inputs['ResourceNames'] -and $Inputs.ResourceNames.Count) { ' and the same -ResourceNames' }) instead of creating another application." -ForegroundColor Yellow
 
-        $Names = Get-EppResourceNames -SubscriptionId $Inputs.SubscriptionId -ApplicationId $Inputs.ApplicationId -ResourcePrefix $Inputs.ResourcePrefix
+        $Names = Get-EppResourceNames -SubscriptionId $Inputs.SubscriptionId -ApplicationId $Inputs.ApplicationId -ResourcePrefix $Inputs.ResourcePrefix `
+            -Overrides $Inputs['ResourceNames']
         $Context.CertificatePlan.VaultName = $Names.keyVault
         $Context.CertificatePlan.VaultResourceId = "/subscriptions/$($Inputs.SubscriptionId)/resourceGroups/$($Names.resourceGroup)/providers/Microsoft.KeyVault/vaults/$($Names.keyVault)"
         $applicationPath = Join-Path $OutputDirectory "application-$($Inputs.ApplicationId).json"
@@ -2452,6 +2522,7 @@ function Invoke-EppDeployment {
             applicationId = $Inputs.ApplicationId; applicationObjectId = $application.Id
             displayName = $application.DisplayName; provider = $ProviderConfiguration.Id
             resourcePrefix = $Inputs.ResourcePrefix; resources = $Names
+            customResourceNames = $Inputs['ResourceNames']; tags = $Inputs['Tags']; useExistingResourceGroup = [bool]$Inputs['UseExistingResourceGroup']
         } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $applicationPath -Encoding utf8NoBOM
         Write-Host "Application registration details saved to: $applicationPath"
         Assert-EppResourceGroup -Inputs $Inputs -Names $Names
@@ -2476,6 +2547,8 @@ function Invoke-EppDeployment {
         language = @{ value = $Inputs.Language }
         remoteBuild = @{ value = [bool]$Package.RequiresRemoteBuild }
         servicePlan = @{ value = $Inputs.ServicePlan }
+        extraTags = @{ value = $(if ($Inputs['Tags']) { $Inputs.Tags } else { @{} }) }
+        useExistingResourceGroup = @{ value = [bool]$Inputs['UseExistingResourceGroup'] }
     }
     $parameterPath = Join-Path $WorkingDirectory 'deployment.parameters.json'
     @{ '$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'; contentVersion = '1.0.0.0'; parameters = $parameters } |
@@ -2533,6 +2606,7 @@ function Invoke-EppDeployment {
             providerSmsEndpoint = $ProviderConfiguration.Settings.EPP_PROVIDER_SMS_ENDPOINT
             providerVoiceEndpoint = $ProviderConfiguration.Settings.EPP_PROVIDER_VOICE_ENDPOINT
             resourcePrefix = $Inputs.ResourcePrefix; resources = $Names
+            customResourceNames = $Inputs['ResourceNames']; tags = $Inputs['Tags']; useExistingResourceGroup = [bool]$Inputs['UseExistingResourceGroup']
             language = $(if ($Inputs.Language -eq 'dotnet') { 'csharp' } else { $Inputs.Language }); servicePlan = $Inputs.ServicePlan
             endpointUrl = $outputs.endpointUrl.value; identifierUri = $outputs.identifierUri.value
             encryptionKeyId = $keyId; certificateThumbprint = $certificate.Thumbprint
@@ -2681,6 +2755,19 @@ function Invoke-EppSetup {
         The legacy dotnet value remains supported for C#.
     .PARAMETER ResourcePrefix
         Interactive resource-name prefix, defaulting to epp on Enter. Required noninteractively.
+    .PARAMETER ResourceNames
+        Exact Azure resource names, for an organisation's naming policy: a hashtable with any of resourceGroup,
+        functionApp, hostingPlan, storageAccount, keyVault, logAnalytics, applicationInsights and outboundIdentity.
+        Names not given are made from -ResourcePrefix as usual. Each is checked against Azure's rules for its type.
+        Reruns must give the same names.
+    .PARAMETER Tags
+        The organisation's own tags (a hashtable), set on every resource and on a resource group the setup creates.
+        The setup's own tags (managedBy, eppApplicationId, eppLanguage, eppServicePlan) can't be replaced.
+    .PARAMETER UseExistingResourceGroup
+        Deploy into an existing resource group (named by -ResourceNames resourceGroup, or the prefix), for example one
+        a platform team created. The group itself (tags, location, locks) is not changed.
+    .PARAMETER ApplicationDisplayName
+        Display name for a new endpoint app registration, instead of asking (default EPP Application).
     .PARAMETER PackageReleaseTag
         Latest stable package release by default. Supply an epp-packages-<run>-<attempt> tag
         to pin a reviewed Function release.
@@ -2724,6 +2811,8 @@ function Invoke-EppSetup {
         [string] $TenantId, [string] $SubscriptionId, [string] $ApplicationId, [string] $Location,
         [string] $Provider, [string] $EndpointRegion,
         [string] $ResourcePrefix,
+        [Collections.IDictionary] $ResourceNames, [Collections.IDictionary] $Tags, [switch] $UseExistingResourceGroup,
+        [string] $ApplicationDisplayName,
         [string] $Language = 'javascript',
         [string] $PackageReleaseTag,
         [string] $ServicePlan,
@@ -2768,6 +2857,9 @@ function Invoke-EppSetup {
         }
         Write-Host "`nEnter remaining customer settings. Supplied values will not be requested again."
         $inputs = @{
+            ResourceNames = ConvertTo-EppResourceNameOverrides $ResourceNames
+            Tags = ConvertTo-EppTags $Tags
+            UseExistingResourceGroup = [bool]$UseExistingResourceGroup
             SourceBaseUri = $SourceBaseUri
             SourceRevision = $sourceRevision
             TenantId = $azureContext.TenantId
@@ -2781,7 +2873,7 @@ function Invoke-EppSetup {
         }
         if ($inputs.ApplicationId -ceq 'create') {
             $inputs.ApplicationId = $null
-            $inputs.NewApplicationDisplayName = Read-EppInput -Name ApplicationDisplayName -Kind ApplicationName `
+            $inputs.NewApplicationDisplayName = Read-EppInput -Name ApplicationDisplayName -Value $ApplicationDisplayName -Kind ApplicationName `
                 -PromptName 'New application display name' -DefaultValue 'EPP Application'
         }
         if (-not [string]::IsNullOrWhiteSpace($Location) -or $NonInteractive) {
@@ -2822,7 +2914,7 @@ function Invoke-EppSetup {
         $inputs.ResourcePrefix = Read-EppInput ResourcePrefix $ResourcePrefix -Kind Prefix `
             -PromptName 'Resource name prefix' -DefaultValue 'epp' -NonInteractive:$NonInteractive
         $names = Get-EppResourceNames -SubscriptionId $inputs.SubscriptionId -ApplicationId $inputs.ApplicationId `
-            -ResourcePrefix $inputs.ResourcePrefix -PendingApplication:([bool]$inputs['NewApplicationDisplayName'])
+            -ResourcePrefix $inputs.ResourcePrefix -PendingApplication:([bool]$inputs['NewApplicationDisplayName']) -Overrides $inputs.ResourceNames
 
         Write-Host "`nChecking prerequisites and the selected Azure context (no resource changes)..." -ForegroundColor Cyan
         $context = Connect-EppContext -Inputs $inputs -Names $names -NonInteractive:$NonInteractive `
@@ -2855,7 +2947,7 @@ function Invoke-EppSetup {
             Write-Warning 'Deployment did not complete. Previously created app registrations and Azure resources are left in place; no rollback or policy activation was attempted. Correct the reported failure and rerun with the same inputs and prefix.'
             if ($inputs['NewApplicationDisplayName']) {
                 if ($inputs.ApplicationId) {
-                    Write-Warning "Reuse the created app with -ApplicationId '$($inputs.ApplicationId)' -ResourcePrefix '$($inputs.ResourcePrefix)'. Do not create another app for this deployment."
+                    Write-Warning "Reuse the created app with -ApplicationId '$($inputs.ApplicationId)' -ResourcePrefix '$($inputs.ResourcePrefix)'$(if ($inputs.ResourceNames.Count) { ' and the same -ResourceNames' }). Do not create another app for this deployment."
                 }
                 else {
                     Write-Warning "If app creation was attempted, check the selected tenant for '$($inputs.NewApplicationDisplayName)' before retrying; a failed response does not prove that no app was created."
