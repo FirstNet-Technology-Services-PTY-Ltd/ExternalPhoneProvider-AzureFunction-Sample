@@ -742,6 +742,14 @@ Microsoft's SMS *sign-in* (a phone number and texted code instead of a password)
 refuses it in tenants created after Microsoft's cutoff: `400 badRequest: "SMS sign-in cannot be enabled for tenants
 created after the SMS sign-in cutoff date."` `-Rollback` still restores whatever value a backup holds.
 
+**Your organisation's naming and tags.** If Azure Policy dictates resource names or tags, the first run takes
+`-ResourceNames @{ resourceGroup = '...'; functionApp = '...'; hostingPlan = '...'; storageAccount = '...';
+keyVault = '...'; logAnalytics = '...'; applicationInsights = '...'; outboundIdentity = '...' }` (any of them; the
+rest come from `-ResourcePrefix`), `-Tags @{ ... }` (on every resource), `-UseExistingResourceGroup` (deploy into a
+group the platform team made, without changing it) and `-ApplicationDisplayName`. Names are checked against Azure's
+rules before anything is created; a rerun reuses the previous run's names and tags. `Get-Help ./Enable-FirstNetSms.ps1
+-Full` has an example.
+
 It handles one channel per policy, SMS by default:
 
 | Run | Policy changed |

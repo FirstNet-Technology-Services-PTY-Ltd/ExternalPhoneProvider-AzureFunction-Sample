@@ -53,6 +53,15 @@ Assert (Get-FirstNetRegionCheck @('southafricanorth') 'southafricanorth') 'regio
 Assert (-not (Get-FirstNetRegionCheck @('eastus') 'southafricanorth')) 'missing region fails'
 Assert (-not (Get-FirstNetRegionCheck @() 'southafricanorth')) 'no regions fails'
 
+# --- an organisation's naming and tags: passed to Microsoft's setup, and reused on a rerun
+$h = ConvertTo-FirstNetHashtable ([pscustomobject]@{ resourceGroup = 'rg-plat01-san-fnsms'; storageAccount = 'stsanfnsmsplat01' })
+Assert ($h -is [hashtable] -and $h.resourceGroup -eq 'rg-plat01-san-fnsms' -and $h.Count -eq 2) 'a saved summary''s names become a hashtable again'
+foreach ($k in @('ResourceNames', 'Tags', 'UseExistingResourceGroup', 'ApplicationDisplayName')) {
+    Assert ($deploySrc -match "setupArgs\.$k = ") "the first run passes -$k to Microsoft's setup"
+}
+Assert ($deploySrc -match "previous\.customResourceNames" -and $deploySrc -match "previous\.useExistingResourceGroup") 'a rerun reuses the names and the resource group choice'
+Assert ($deploySrc -match "SourceRef = '4f11505589318134bddbfd3f78cd500427e80bab'") 'pinned to the setup commit with -ResourceNames, -Tags and -UseExistingResourceGroup'
+
 # --- activation: SMS off -> pilot group only
 $off = @{ state = 'disabled'; includeTargets = @(@{ targetType = 'group'; id = 'all_users'; isRegistrationRequired = $false; isUsableForSignIn = $true }); telecomProviderSettings = $null }
 $a = Get-FirstNetActivation -Current $off -AppId $app -EndpointUrl $url -GroupId $group
