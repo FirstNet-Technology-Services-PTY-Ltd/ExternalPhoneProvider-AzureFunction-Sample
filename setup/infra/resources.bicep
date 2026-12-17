@@ -11,6 +11,7 @@ param language string
 param remoteBuild bool
 @allowed(['FC1', 'EP1'])
 param servicePlan string = 'EP1'
+param extraTags object = {}
 
 var isFlexConsumption = servicePlan == 'FC1'
 
@@ -33,12 +34,12 @@ var runtimes = {
 }
 var runtime = runtimes[language]
 
-var tags = {
+var tags = union(extraTags, {
   managedBy: 'EPP-Setup'
   eppApplicationId: applicationId
   eppLanguage: language
   eppServicePlan: servicePlan
-}
+})
 var blobDataOwnerRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
 var blobDataContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
 var queueDataContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '974c5e8b-45b9-4653-ba55-5f855dd0fb88')
